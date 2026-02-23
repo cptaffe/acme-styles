@@ -107,37 +107,35 @@ func FindLayer(winID int, name string) (*StyleLayer, bool) {
 }
 
 // ErrSeqMismatch is returned by Apply when the window's edit-sequence number
-// changed between the readWriteSeq call and the first byte written to the
-// style file.  The caller should discard the stale result and re-highlight
-// once the triggering edit's notification arrives.
+// has advanced past seq before the first byte was written to the style file.
+// The caller should discard the stale result and re-highlight once the
+// triggering edit's notification arrives.
 var ErrSeqMismatch = errors.New("seq mismatch")
 
-// readWriteSeq records the layer's current edit-sequence position by opening
-// the seq file ORDWR, reading the current value, and writing it back on the
-// same fid.  The next style write will fail with ErrSeqMismatch if any edit
-// arrives between this call and the write.  Uses a single ORDWR fid to save
-// a round-trip.
-func (sl *StyleLayer) readWriteSeq(fs *client.Fsys) error {
-	fid, err := fs.Open(fmt.Sprintf("%d/layers/%d/seq", sl.WinID, sl.LayerID), plan9.ORDWR)
+// writeSeq writes seq to the layer's seq file (OWRITE).  acme-styles records
+// the value at Clunk and rejects the subsequent style write with ErrSeqMismatch
+// if ws.seq has advanced past seq by then — i.e. an edit arrived between the
+// caller's last-known seq and the style write.
+func (sl *StyleLayer) writeSeq(fs *client.Fsys, seq int) error {
+	fid, err := fs.Open(fmt.Sprintf("%d/layers/%d/seq", sl.WinID, sl.LayerID), plan9.OWRITE)
 	if err != nil {
 		return err
 	}
 	defer fid.Close()
-	data, err := io.ReadAll(fid)
-	if err != nil {
-		return err
-	}
-	_, err = fid.Write(data) // write same bytes back → arms guard at Clunk
+	_, err = fmt.Fprintf(fid, "%d", seq)
 	return err
 }
 
 // Apply writes the given highlight spans to the layer using the master
 // palette (defined in ~/lib/acme/styles) for colour/font information.
-// It records the edit-sequence position before writing so that a concurrent
-// edit causes the write to fail with ErrSeqMismatch instead of applying
-// stale highlights.  Opening the layer's style file OWRITE causes acme-styles to
-// clear and replace its contents atomically; a compositor flush fires at clunk.
-func (sl *StyleLayer) Apply(entries []Entry) error {
+// seq must be the caller's local edit-sequence counter — the number of body
+// edits the caller has observed so far.  acme-styles rejects the write with
+// ErrSeqMismatch if any edit arrived that the caller has not yet seen, so
+// stale highlights are never applied.  The caller should re-highlight once
+// the new edit notification arrives.
+// Opening the layer's style file OWRITE causes acme-styles to clear and
+// replace its contents atomically; a compositor flush fires at clunk.
+func (sl *StyleLayer) Apply(seq int, entries []Entry) error {
 	if sl == nil {
 		return nil
 	}
@@ -151,7 +149,7 @@ func (sl *StyleLayer) Apply(entries []Entry) error {
 		return err
 	}
 
-	if err := sl.readWriteSeq(fs); err != nil {
+	if err := sl.writeSeq(fs, seq); err != nil {
 		return err
 	}
 
