@@ -161,9 +161,9 @@ func (ws *WinState) run() {
 			}
 			switch e.Op {
 			case 'S':
-				// Synthetic event emitted by startLogChan after a re-arm
-				// (ErrSeqMismatch on ReadLog).  Reset our counter to the
-				// newly armed position.
+				// Synthetic event emitted by startLogChan after a re-run of
+				// ReadWriteSeq (ErrSeqMismatch on ReadLog).  Reset our
+				// counter to the newly recorded position.
 				ws.seq = e.Q0
 			case 'I':
 				ws.seq++
@@ -189,17 +189,19 @@ func (ws *WinState) run() {
 	}
 }
 
-// startLogChan opens window ws.ID via acme.Open, arms the rdevent position via
-// the per-window ORDWR seq protocol, then starts a goroutine that delivers
-// body-edit events.
+// startLogChan opens window ws.ID via acme.Open, records the current
+// edit-sequence position via ReadWriteSeq, then starts a goroutine that
+// delivers body-edit events.
 //
-// The arm protocol (open <id>/seq ORDWR → read N → write N → close) is atomic
-// with respect to concurrent body edits: if an edit races between the read and
-// write, acme rejects the write with ErrSeqMismatch and ArmLog is retried.
+// ReadWriteSeq (open <id>/seq ORDWR → read N → write N → close) is atomic
+// with respect to concurrent body edits: if an edit races between the read
+// and write, acme rejects the write with ErrSeqMismatch and ReadWriteSeq is
+// retried.
 //
-// If ErrSeqMismatch is returned while reading the log (a gap between the arm
-// and the first read), the goroutine resets the log fid, re-arms, and emits a
-// synthetic 'S' event so run() can update ws.seq before continuing.
+// If ErrSeqMismatch is returned while reading the log (a gap between the
+// ReadWriteSeq and the first read), the goroutine resets the log fid,
+// re-runs ReadWriteSeq, and emits a synthetic 'S' event so run() can update
+// ws.seq before continuing.
 //
 // The returned logChanMsg.cancel is a context.CancelFunc that cancels logCtx.
 // A closer goroutine blocks on <-logCtx.Done() then calls w.CloseFiles(),
@@ -214,25 +216,26 @@ func (ws *WinState) startLogChan() logChanMsg {
 		return logChanMsg{}
 	}
 
-	// arm performs the ORDWR round-trip and retries on ErrSeqMismatch.
-	arm := func() (int, bool) {
+	// rws calls ReadWriteSeq, retrying immediately on ErrSeqMismatch
+	// (edit raced between the read and write; retry is always safe).
+	rws := func() (int, bool) {
 		for {
-			seq, err := w.ArmLog()
+			seq, err := w.ReadWriteSeq()
 			if err == nil {
 				return seq, true
 			}
 			if !errors.Is(err, acme.ErrSeqMismatch) {
-				log.Error("arm log seq", zap.Error(err))
+				log.Error("ReadWriteSeq", zap.Error(err))
 				return 0, false
 			}
 		}
 	}
-	initSeq, ok := arm()
+	initSeq, ok := rws()
 	if !ok {
 		w.CloseFiles()
 		return logChanMsg{}
 	}
-	log.Debug("armed acme seq check", zap.Int("seq", initSeq))
+	log.Debug("recorded seq position", zap.Int("seq", initSeq))
 
 	logCtx, logCancel := context.WithCancel(ws.ctx)
 	// Closer goroutine: unblocks ReadLog once the log context is done.
@@ -246,9 +249,9 @@ func (ws *WinState) startLogChan() logChanMsg {
 			e, err := w.ReadLog()
 			if err != nil {
 				if errors.Is(err, acme.ErrSeqMismatch) {
-					// Gap between arm and first read; reset and re-arm.
-					w.ResetLog()
-					newSeq, ok := arm()
+					// Gap between ReadWriteSeq and first read; reset and retry.
+					w.Reset()
+					newSeq, ok := rws()
 					if !ok {
 						return
 					}
