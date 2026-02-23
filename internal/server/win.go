@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"strconv"
 	"strings"
@@ -13,6 +14,15 @@ import (
 	"github.com/cptaffe/acme-styles/logger"
 	"github.com/cptaffe/acme-styles/style"
 	"go.uber.org/zap"
+)
+
+// flushResult is the outcome of a diffAndWrite call.
+type flushResult int
+
+const (
+	flushOK         flushResult = iota // write succeeded; update prevRuns
+	flushSeqMismatch                   // acme rejected: edit raced; retry after next I/D
+	flushConnErr                       // acme connection dead; reopen ws.win and retry
 )
 
 // coalesceDelay is the window during which multiple flush triggers are batched
@@ -316,17 +326,26 @@ func (ws *WinState) doFlush() {
 	if ws.pending == nil {
 		return
 	}
-	if ws.diffAndWrite(ws.prevPalette, ws.pending.pal, ws.prevRuns, ws.pending.runs) {
-		// Seq mismatch: an edit raced between our WriteSeq and Style call.
+	switch ws.diffAndWrite(ws.prevPalette, ws.pending.pal, ws.prevRuns, ws.pending.runs) {
+	case flushOK:
+		ws.prevPalette = ws.pending.pal
+		ws.prevRuns = ws.pending.runs
+		ws.pending = nil
+	case flushSeqMismatch:
+		// An edit raced between our WriteSeq and Style call.
 		// The edit is already in the log stream and will increment ws.seq
 		// on the next I/D event, after which the flush timer will fire and
 		// retry with the correct seq.  No restart needed.
 		resetTimer(ws.flushTimer, coalesceDelay)
-		return
+	case flushConnErr:
+		// Connection to acme is broken.  Try to reopen it; if successful,
+		// schedule a retry.  prevRuns is left unchanged so the next diff
+		// writes the full correct state.
+		ws.reopenWin()
+		if ws.win != nil {
+			resetTimer(ws.flushTimer, coalesceDelay)
+		}
 	}
-	ws.prevPalette = ws.pending.pal
-	ws.prevRuns = ws.pending.runs
-	ws.pending = nil
 }
 
 // restartLog cancels the current log reader goroutine and starts a new one,
@@ -357,43 +376,100 @@ func resetTimer(t *time.Timer, d time.Duration) {
 	t.Reset(d)
 }
 
+// isConnErr reports whether err indicates a broken acme connection
+// (as opposed to a protocol-level rejection like seq mismatch).
+func isConnErr(err error) bool {
+	return errors.Is(err, io.EOF) ||
+		strings.Contains(err.Error(), "use of closed network connection") ||
+		strings.Contains(err.Error(), "broken pipe")
+}
+
 // diffAndWrite compares old and new compositions and writes the minimal
-// diff to acme.  Returns true if acme rejected the write with "seq mismatch"
-// (a body edit arrived between the seq arm and this write), in which case
-// the caller should restart the log channel and retry.
+// diff to acme.  Returns flushSeqMismatch if acme rejected with "seq
+// mismatch" (caller should retry after next I/D), flushConnErr if the
+// connection is broken (caller should reopen ws.win and retry), or
+// flushOK on success.
 // Must be called from within the window goroutine.
-func (ws *WinState) diffAndWrite(oldPal, newPal []style.PaletteEntry, oldRuns, newRuns []style.StyleRun) bool {
+func (ws *WinState) diffAndWrite(oldPal, newPal []style.PaletteEntry, oldRuns, newRuns []style.StyleRun) flushResult {
 	if ws.win == nil {
-		return false
+		return flushConnErr
 	}
-	writeStyle := func(data []byte) bool {
+	log := logger.L(ws.ctx)
+	writeStyle := func(data []byte) flushResult {
 		// Re-arm immediately before writing so the check only fires if an
 		// edit races in the tiny window between WriteSeq and Style.
 		if err := ws.win.WriteSeq(ws.seq); err != nil {
 			if errors.Is(err, acme.ErrSeqMismatch) {
-				return true // edit raced with the arm itself; retry
+				return flushSeqMismatch
 			}
-			logger.L(ws.ctx).Error("write seq", zap.Error(err))
+			if isConnErr(err) {
+				log.Error("write seq: connection error", zap.Error(err))
+				return flushConnErr
+			}
+			log.Error("write seq", zap.Error(err))
 		}
 		if err := ws.win.Style(data); err != nil {
 			if errors.Is(err, acme.ErrSeqMismatch) {
-				return true
+				return flushSeqMismatch
 			}
-			logger.L(ws.ctx).Error("style write", zap.Error(err))
+			if isConnErr(err) {
+				log.Error("style write: connection error", zap.Error(err))
+				return flushConnErr
+			}
+			log.Error("style write", zap.Error(err))
 		}
-		return false
+		return flushOK
 	}
 	if palettesEqual(oldPal, newPal) {
 		q0, q1, changed := diffRuns(oldRuns, newRuns)
 		if !changed {
-			return false
+			return flushOK
 		}
+		data := []byte(formatAt(newPal, newRuns, q0, q1))
+		log.Debug("flush partial", zap.Int("q0", q0), zap.Int("q1", q1),
+			zap.Int("oldRuns", len(oldRuns)), zap.Int("newRuns", len(newRuns)))
 		if err := ws.win.Addr("#%d,#%d", q0, q1); err != nil {
+			if isConnErr(err) {
+				log.Error("addr write: connection error", zap.Error(err))
+				return flushConnErr
+			}
+			// Non-fatal addr error (e.g. window closing): fall back to full write.
+			log.Debug("addr failed, falling back to full write", zap.Error(err))
 			return writeStyle([]byte(style.Format(newPal, newRuns)))
 		}
-		return writeStyle([]byte(formatAt(newPal, newRuns, q0, q1)))
+		return writeStyle(data)
 	}
+	log.Debug("flush full (palette changed)",
+		zap.Int("oldRuns", len(oldRuns)), zap.Int("newRuns", len(newRuns)))
 	return writeStyle([]byte(style.Format(newPal, newRuns)))
+}
+
+// reopenWin closes the broken acme connection and opens a fresh one.
+// On success ws.win is set; on failure ws.win is nil.
+// Must be called from within the window goroutine.
+func (ws *WinState) reopenWin() {
+	log := logger.L(ws.ctx)
+	if ws.win != nil {
+		ws.win.CloseFiles()
+		ws.win = nil
+	}
+	f, err := acme.Mount()
+	if err != nil {
+		log.Error("reconnect to acme", zap.Error(err))
+		return
+	}
+	w, err := f.Open(ws.ID, nil)
+	if err != nil {
+		log.Error("reopen acme window after reconnect", zap.Error(err))
+		return
+	}
+	// Re-arm the seq guard on the fresh connection so the next style
+	// write passes the check.
+	if seq, err := w.ReadSeq(); err == nil {
+		_ = w.WriteSeq(seq)
+	}
+	ws.win = w
+	log.Info("reconnected to acme")
 }
 
 // maybeStartLog starts edit tracking for this window if it hasn't been started
@@ -690,3 +766,4 @@ func (ws *WinState) SpliceLayerStyle(layID int, palette []style.PaletteEntry, ab
 		ws.scheduleFlush()
 	})
 }
+
