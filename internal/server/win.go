@@ -52,6 +52,12 @@ type WinState struct {
 	prevRuns    []style.StyleRun
 	pending     *flushMsg
 	flushTimer  *time.Timer
+	// seq is the window's edit sequence counter.  It is initialised from the
+	// 'S' event that opens every per-window log stream, then incremented on
+	// every 'I' and 'D' event.  Clients read it via the layer's seq file and
+	// can arm a guard (via SetSeqCheck / ConsumeSeqCheck) so that the next
+	// style write fails with "seq mismatch" if any edit arrived in between.
+	seq int
 	// editCh delivers insert/delete events from id/log.  It is nil until the
 	// first layer is created for this window (lazy connection).
 	editCh <-chan *acme.WinLogEvent
@@ -131,9 +137,15 @@ func (ws *WinState) run() {
 				continue
 			}
 			switch e.Op {
+			case 'S':
+				// Initial seq number sent as the first event when the log is
+				// opened.  Initialise our counter to match acme's current state.
+				ws.seq = e.Q0
 			case 'I':
+				ws.seq++
 				ws.applyInsert(e.Q0, e.Q1)
 			case 'D':
+				ws.seq++
 				ws.applyDelete(e.Q0, e.Q1)
 			}
 
@@ -410,6 +422,54 @@ func (ws *WinState) ConsumeAddr(layID int) (q0, q1 int, ok bool) {
 		}
 	})
 	return
+}
+
+// GetSeq returns the window's current edit sequence number.
+// Clients read this via the layer's seq file to arm a seq guard.
+func (ws *WinState) GetSeq() int {
+	var seq int
+	ws.call(func(ws *WinState) { seq = ws.seq })
+	return seq
+}
+
+// SetSeqCheck arms the seq guard for layID: the next style write will be
+// rejected with "seq mismatch" if ws.seq != check at that point.
+// Called at Clunk of a seq fid that received writes.
+func (ws *WinState) SetSeqCheck(layID int, check int) {
+	ws.submit(func(ws *WinState) {
+		for _, l := range ws.layers {
+			if l.ID == layID {
+				l.seqArmed = true
+				l.seqCheck = check
+				return
+			}
+		}
+	})
+}
+
+// ConsumeSeqCheck verifies the seq guard for layID and clears it.
+// Returns "seq mismatch" if the guard was armed and ws.seq != seqCheck,
+// nil otherwise (including when no guard was armed).
+// Called on the first Write to a style fid to reject stale writes eagerly.
+func (ws *WinState) ConsumeSeqCheck(layID int) error {
+	var mismatch bool
+	if !ws.call(func(ws *WinState) {
+		for _, l := range ws.layers {
+			if l.ID == layID {
+				if l.seqArmed {
+					mismatch = ws.seq != l.seqCheck
+					l.seqArmed = false
+				}
+				return
+			}
+		}
+	}) {
+		return fmt.Errorf("call timeout")
+	}
+	if mismatch {
+		return fmt.Errorf("seq mismatch")
+	}
+	return nil
 }
 
 // SetLayerName renames a layer.

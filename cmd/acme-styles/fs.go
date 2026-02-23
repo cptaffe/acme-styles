@@ -34,6 +34,7 @@ const (
 	ftStyle     = 8
 	ftAddr      = 9
 	ftComposed  = 10 // <winid>/style — last compositor output written to acme
+	ftSeq       = 11 // <winid>/layers/<layid>/seq — edit sequence guard
 )
 
 func isDir(ft int) bool {
@@ -92,6 +93,9 @@ func (fs *fsServer) makeDir(ft, winID, layID int) plan9.Dir {
 	case ftAddr:
 		name = "addr"
 		mode = 0222
+	case ftSeq:
+		name = "seq"
+		mode = 0666
 	case ftComposed:
 		name = "style"
 		mode = 0444
@@ -162,6 +166,8 @@ func (fs *fsServer) walkStep(ft, winID, layID int, name string) (int, int, int, 
 			return ftStyle, winID, layID, nil
 		case "addr":
 			return ftAddr, winID, layID, nil
+		case "seq":
+			return ftSeq, winID, layID, nil
 		}
 		return 0, 0, 0, ErrNoFile
 	default:
@@ -193,6 +199,7 @@ func (fs *fsServer) buildReadDir(ft, winID, layID int) []byte {
 		dirs = append(dirs, fs.makeDir(ftCtl, winID, layID))
 		dirs = append(dirs, fs.makeDir(ftStyle, winID, layID))
 		dirs = append(dirs, fs.makeDir(ftAddr, winID, layID))
+		dirs = append(dirs, fs.makeDir(ftSeq, winID, layID))
 	}
 	var buf []byte
 	for _, d := range dirs {
@@ -334,6 +341,13 @@ func (fs *fsServer) srvOpen(ctx context.Context, fid *srv9p.Fid, mode uint8) err
 			a.rbuf = []byte(w.ComposedText())
 		}
 
+	case ftSeq:
+		if m == plan9.OREAD || m == plan9.ORDWR {
+			if w := fs.s.GetWin(a.winID); w != nil {
+				a.rbuf = []byte(strconv.Itoa(w.GetSeq()) + "\n")
+			}
+		}
+
 	case ftStyle:
 		if m == plan9.OREAD || m == plan9.ORDWR {
 			if w := fs.s.GetWin(a.winID); w != nil {
@@ -406,7 +420,19 @@ func (fs *fsServer) srvWrite(ctx context.Context, fid *srv9p.Fid, data []byte, o
 		}
 		w.SetLayerName(a.layID, strings.TrimRight(string(data), "\n\r "))
 
+	case ftSeq:
+		a.wbuf = append(a.wbuf, data...)
+
 	case ftStyle:
+		// On the first write, check and consume any armed seq guard so that
+		// a stale write is rejected before any data is accumulated.
+		if len(a.wbuf) == 0 {
+			if w := fs.s.GetWin(a.winID); w != nil {
+				if err := w.ConsumeSeqCheck(a.layID); err != nil {
+					return 0, err
+				}
+			}
+		}
 		// Accumulate all writes; parse and apply atomically at Clunk.
 		a.wbuf = append(a.wbuf, data...)
 
@@ -418,11 +444,22 @@ func (fs *fsServer) srvWrite(ctx context.Context, fid *srv9p.Fid, data []byte, o
 
 func (fs *fsServer) srvClunk(fid *srv9p.Fid) {
 	a, ok := fid.Aux().(*fidAux)
-	if !ok || a == nil || a.ft != ftStyle || len(a.wbuf) == 0 {
+	if !ok || a == nil || len(a.wbuf) == 0 {
 		return
 	}
 	w := fs.s.GetWin(a.winID)
 	if w == nil {
+		return
+	}
+
+	if a.ft == ftSeq {
+		if check, err := strconv.Atoi(strings.TrimSpace(string(a.wbuf))); err == nil {
+			w.SetSeqCheck(a.layID, check)
+		}
+		return
+	}
+
+	if a.ft != ftStyle {
 		return
 	}
 	palette, runs := server.ParseStyleContent(string(a.wbuf))
