@@ -279,6 +279,9 @@ func (ws *WinState) applyInsert(q0, n int) {
 		adjustRunsInsert(l.Runs, q0, n)
 	}
 	adjustRunsInsert(ws.prevRuns, q0, n)
+	if ws.pending != nil {
+		adjustRunsInsert(ws.pending.runs, q0, n)
+	}
 }
 
 func (ws *WinState) applyDelete(q0, q1 int) {
@@ -286,6 +289,9 @@ func (ws *WinState) applyDelete(q0, q1 int) {
 		l.Runs = adjustRunsDelete(l.Runs, q0, q1)
 	}
 	ws.prevRuns = adjustRunsDelete(ws.prevRuns, q0, q1)
+	if ws.pending != nil {
+		ws.pending.runs = adjustRunsDelete(ws.pending.runs, q0, q1)
+	}
 }
 
 // scheduleFlush recomposes all layers and arms the coalesce timer.
@@ -297,17 +303,17 @@ func (ws *WinState) scheduleFlush() {
 }
 
 // doFlush writes the pending composition to acme and clears ws.pending.
-// On seq mismatch it restarts the log channel and keeps ws.pending so the
-// write is retried after the new channel initialises.
 // Must be called from within the window goroutine.
 func (ws *WinState) doFlush() {
 	if ws.pending == nil {
 		return
 	}
 	if ws.diffAndWrite(ws.prevPalette, ws.pending.pal, ws.prevRuns, ws.pending.runs) {
-		// Seq mismatch: an edit slipped in between arming and the write.
-		// Restart the log channel (re-reads and re-arms seq) and retry.
-		ws.restartLog()
+		// Seq mismatch: an edit raced between our WriteSeq and Style call.
+		// The edit is already in the log stream and will increment ws.seq
+		// on the next I/D event, after which the flush timer will fire and
+		// retry with the correct seq.  No restart needed.
+		resetTimer(ws.flushTimer, coalesceDelay)
 		return
 	}
 	ws.prevPalette = ws.pending.pal
@@ -353,8 +359,16 @@ func (ws *WinState) diffAndWrite(oldPal, newPal []style.PaletteEntry, oldRuns, n
 		return false
 	}
 	writeStyle := func(data []byte) bool {
+		// Re-arm immediately before writing so the check only fires if an
+		// edit races in the tiny window between WriteSeq and Style.
+		if err := ws.win.WriteSeq(ws.seq); err != nil {
+			if errors.Is(err, acme.ErrSeqMismatch) {
+				return true // edit raced with the arm itself; retry
+			}
+			logger.L(ws.ctx).Error("write seq", zap.Error(err))
+		}
 		if err := ws.win.Style(data); err != nil {
-			if strings.Contains(err.Error(), "seq mismatch") {
+			if errors.Is(err, acme.ErrSeqMismatch) {
 				return true
 			}
 			logger.L(ws.ctx).Error("style write", zap.Error(err))
