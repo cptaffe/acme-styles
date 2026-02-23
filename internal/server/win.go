@@ -6,7 +6,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"9fans.net/go/acme"
@@ -33,9 +32,9 @@ type flushMsg struct {
 // logChanMsg is the result delivered on logChanCh once startLogChan's
 // goroutine has initialised the log reader.
 type logChanMsg struct {
-	initSeq int                        // seq read from acme at log-open time
-	ch      <-chan *acme.WinLogEvent   // nil on failure
-	cancel  func()                     // closes the win to unblock ReadLog; idempotent
+	initSeq int                      // seq read from acme at log-open time
+	ch      <-chan *acme.WinLogEvent // nil on failure
+	cancel  func()                   // cancels the log context; idempotent (context.CancelFunc)
 }
 
 // WinState is the actor for one acme window.
@@ -73,9 +72,10 @@ type WinState struct {
 	// logChanCh receives the logChanMsg once startLogChan's goroutine completes.
 	// It is nil before log tracking starts and nil again once editCh is set.
 	logChanCh chan logChanMsg
-	// logCancel closes the underlying acme.Win used by the current log reader
-	// goroutine, causing ReadLog to return an error and the goroutine to exit.
-	// It is idempotent (backed by sync.Once) and may be nil if no log is open.
+	// logCancel cancels the log context for the current log reader goroutine,
+	// triggering CloseFiles (via the closer goroutine) and causing both the
+	// ReadLog and the channel send to unblock and exit.  It is a
+	// context.CancelFunc (idempotent) and is nil when no log is open.
 	logCancel func()
 }
 
@@ -193,8 +193,10 @@ func (ws *WinState) run() {
 //     causes that style write to fail with "seq mismatch", which triggers a
 //     restart via restartLog.
 //
-// The returned logChanMsg.cancel closes the underlying win, unblocking any
-// in-progress ReadLog and causing the goroutine to exit.  It is idempotent.
+// The returned logChanMsg.cancel is a context.CancelFunc that cancels logCtx.
+// A closer goroutine blocks on <-logCtx.Done() then calls w.CloseFiles(),
+// unblocking ReadLog.  The log reader selects on logCtx.Done() when sending,
+// so both blocking points are covered without sync.Once or a done channel.
 func (ws *WinState) startLogChan() logChanMsg {
 	log := logger.L(ws.ctx)
 	log.Debug("opening log win")
@@ -217,22 +219,27 @@ func (ws *WinState) startLogChan() logChanMsg {
 	}
 	log.Debug("armed acme seq check", zap.Int("seq", seq))
 
-	var once sync.Once
-	cancel := func() { once.Do(w.CloseFiles) }
+	logCtx, logCancel := context.WithCancel(ws.ctx)
+	// Closer goroutine: unblocks ReadLog once the log context is done.
+	go func() { <-logCtx.Done(); w.CloseFiles() }()
 
 	ch := make(chan *acme.WinLogEvent)
 	go func() {
-		defer cancel()
+		defer logCancel()
 		defer close(ch)
 		for {
 			e, err := w.ReadLog()
 			if err != nil {
 				return
 			}
-			ch <- e
+			select {
+			case ch <- e:
+			case <-logCtx.Done():
+				return
+			}
 		}
 	}()
-	return logChanMsg{initSeq: seq, ch: ch, cancel: cancel}
+	return logChanMsg{initSeq: seq, ch: ch, cancel: logCancel}
 }
 
 // ---- internal goroutine-owned helpers ----
