@@ -23,6 +23,7 @@
 package layer
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -105,10 +106,36 @@ func FindLayer(winID int, name string) (*StyleLayer, bool) {
 	return &StyleLayer{WinID: winID, LayerID: id, name: name}, true
 }
 
+// ErrSeqMismatch is returned by Apply when the window's edit-sequence number
+// changed between when the seq guard was armed and the first byte was written
+// to the style file.  The caller should discard the stale result and
+// re-highlight once the triggering edit's notification arrives.
+var ErrSeqMismatch = errors.New("seq mismatch")
+
+// armSeq reads the current edit-sequence number from the layer's seq file and
+// writes it back to arm the guard: the next style write will fail with
+// ErrSeqMismatch if any edit arrives between this call and the write.
+// Uses a single ORDWR fid to save a round-trip.
+func (sl *StyleLayer) armSeq(fs *client.Fsys) error {
+	fid, err := fs.Open(fmt.Sprintf("%d/layers/%d/seq", sl.WinID, sl.LayerID), plan9.ORDWR)
+	if err != nil {
+		return err
+	}
+	defer fid.Close()
+	data, err := io.ReadAll(fid)
+	if err != nil {
+		return err
+	}
+	_, err = fid.Write(data) // write same bytes back → arms guard at Clunk
+	return err
+}
+
 // Apply writes the given highlight spans to the layer using the master
 // palette (defined in ~/lib/acme/styles) for colour/font information.
-// Opening the layer's style file OWRITE causes acme-styles to clear and
-// replace its contents atomically; a compositor flush fires at fid clunk.
+// It arms the edit-sequence guard before writing so that a concurrent edit
+// causes the write to fail with ErrSeqMismatch instead of applying stale
+// highlights.  Opening the layer's style file OWRITE causes acme-styles to
+// clear and replace its contents atomically; a compositor flush fires at clunk.
 func (sl *StyleLayer) Apply(entries []Entry) error {
 	if sl == nil {
 		return nil
@@ -117,11 +144,33 @@ func (sl *StyleLayer) Apply(entries []Entry) error {
 		sl.Clear()
 		return nil
 	}
+
+	fs, err := defaultFsys()
+	if err != nil {
+		return err
+	}
+
+	if err := sl.armSeq(fs); err != nil {
+		return err
+	}
+
 	var sb strings.Builder
 	for _, e := range entries {
 		fmt.Fprintf(&sb, "%d %d %s\n", e.Start, e.End-e.Start, e.Name)
 	}
-	return sl.Write(sb.String())
+
+	fid, err := fs.Open(fmt.Sprintf("%d/layers/%d/style", sl.WinID, sl.LayerID), plan9.OWRITE)
+	if err != nil {
+		return err
+	}
+	defer fid.Close()
+	if _, err := fid.Write([]byte(sb.String())); err != nil {
+		if err.Error() == "seq mismatch" {
+			return ErrSeqMismatch
+		}
+		return err
+	}
+	return nil
 }
 
 // Write sends pre-formatted layer text directly to the compositor.
