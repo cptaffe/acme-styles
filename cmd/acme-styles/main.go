@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"log"
 	"os"
@@ -85,6 +86,8 @@ func main() {
 }
 
 // watchLog seeds window state from acme and then streams opens/closes.
+// It reopens the acme log whenever it receives ErrSeqMismatch, re-arming
+// the rdevent starting position at the current sequence number.
 func watchLog(s *server.Server) {
 	ctx := s.Ctx()
 	l := logger.L(ctx)
@@ -97,12 +100,25 @@ func watchLog(s *server.Server) {
 		s.AddWin(w.ID)
 	}
 
-	lr, err := retryOn(ctx, 10, 200*time.Millisecond, acme.Log)
-	if err != nil {
-		l.Fatal("acme.Log", zap.Error(err))
+	for {
+		// retryOn will itself retry if acme.Log returns ErrSeqMismatch
+		// during the seq arm phase.
+		lr, err := retryOn(ctx, 10, 200*time.Millisecond, acme.Log)
+		if err != nil {
+			l.Fatal("acme.Log", zap.Error(err))
+		}
+		if !watchLogOnce(ctx, l, s, lr) {
+			lr.Close()
+			return // context cancelled or fatal error
+		}
+		lr.Close()
+		// seq mismatch: reopen with fresh position
 	}
-	defer lr.Close()
+}
 
+// watchLogOnce drains lr until an error. It returns true if the caller
+// should reopen the log (ErrSeqMismatch), false on shutdown or fatal error.
+func watchLogOnce(ctx context.Context, l *zap.Logger, s *server.Server, lr *acme.LogReader) bool {
 	type logResult struct {
 		ev  acme.LogEvent
 		err error
@@ -120,11 +136,14 @@ func watchLog(s *server.Server) {
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return false
 		case res := <-ch:
 			if res.err != nil {
 				if ctx.Err() != nil {
-					return
+					return false
+				}
+				if errors.Is(res.err, acme.ErrSeqMismatch) {
+					return true
 				}
 				l.Fatal("acme log", zap.Error(res.err))
 			}
