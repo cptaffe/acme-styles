@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"9fans.net/go/acme"
@@ -27,6 +28,14 @@ const callTimeout = 5 * time.Second
 type flushMsg struct {
 	pal  []style.PaletteEntry
 	runs []style.StyleRun
+}
+
+// logChanMsg is the result delivered on logChanCh once startLogChan's
+// goroutine has initialised the log reader.
+type logChanMsg struct {
+	initSeq int                        // seq read from acme at log-open time
+	ch      <-chan *acme.WinLogEvent   // nil on failure
+	cancel  func()                     // closes the win to unblock ReadLog; idempotent
 }
 
 // WinState is the actor for one acme window.
@@ -52,8 +61,8 @@ type WinState struct {
 	prevRuns    []style.StyleRun
 	pending     *flushMsg
 	flushTimer  *time.Timer
-	// seq is the window's edit sequence counter.  It is initialised from the
-	// 'S' event that opens every per-window log stream, then incremented on
+	// seq is the window's edit sequence counter.  It is initialised from
+	// acme's seq file when the log channel is opened, then incremented on
 	// every 'I' and 'D' event.  Clients read it via the layer's seq file and
 	// can arm a guard (via SetSeqCheck / ConsumeSeqCheck) so that the next
 	// style write fails with "seq mismatch" if any edit arrived in between.
@@ -61,9 +70,13 @@ type WinState struct {
 	// editCh delivers insert/delete events from id/log.  It is nil until the
 	// first layer is created for this window (lazy connection).
 	editCh <-chan *acme.WinLogEvent
-	// logChanCh receives the editCh once startLogChan's goroutine completes.
+	// logChanCh receives the logChanMsg once startLogChan's goroutine completes.
 	// It is nil before log tracking starts and nil again once editCh is set.
-	logChanCh chan (<-chan *acme.WinLogEvent)
+	logChanCh chan logChanMsg
+	// logCancel closes the underlying acme.Win used by the current log reader
+	// goroutine, causing ReadLog to return an error and the goroutine to exit.
+	// It is idempotent (backed by sync.Once) and may be nil if no log is open.
+	logCancel func()
 }
 
 // submit enqueues fn to run in the window's goroutine.  Returns immediately;
@@ -120,10 +133,19 @@ func (ws *WinState) run() {
 
 	for {
 		select {
-		case ch := <-ws.logChanCh:
-			ws.editCh = ch
+		case msg := <-ws.logChanCh:
 			ws.logChanCh = nil // nil channel blocks forever; remove from select
-			log.Debug("opened log chan", zap.Bool("ok", ws.editCh != nil))
+			if ws.logCancel != nil {
+				ws.logCancel()
+			}
+			ws.logCancel = msg.cancel
+			if msg.ch != nil {
+				ws.seq = msg.initSeq
+				ws.editCh = msg.ch
+				log.Debug("opened log chan", zap.Int("seq", ws.seq))
+			} else {
+				log.Warn("failed to open log chan")
+			}
 
 		case fn := <-ws.cmdCh:
 			fn(ws)
@@ -137,10 +159,6 @@ func (ws *WinState) run() {
 				continue
 			}
 			switch e.Op {
-			case 'S':
-				// Initial seq number sent as the first event when the log is
-				// opened.  Initialise our counter to match acme's current state.
-				ws.seq = e.Q0
 			case 'I':
 				ws.seq++
 				ws.applyInsert(e.Q0, e.Q1)
@@ -165,26 +183,46 @@ func (ws *WinState) run() {
 	}
 }
 
-// startLogChan opens window ws.ID via acme.Open and returns a channel that
-// delivers per-window body-edit events.  It is called lazily (via
-// maybeStartLog) only when the first layer is created, so windows with no
-// active layers never open a log fid.
+// startLogChan opens window ws.ID via acme.Open, reads and re-writes acme's
+// seq file to initialise ws.seq and arm acme's edit-sequence check, then
+// starts a goroutine that delivers per-window body-edit events.
 //
-// The goroutine exits when ReadLog returns an error (window deleted or
-// process exiting).  run() exits independently on ctx.Done() and does not
-// depend on this channel closing first.
-func (ws *WinState) startLogChan() <-chan *acme.WinLogEvent {
+// The protocol (read seq → write seq → open log) ensures that:
+//   - ws.seq is initialised to acme's current edit count, and
+//   - any edit that occurs between the seq write and a subsequent style write
+//     causes that style write to fail with "seq mismatch", which triggers a
+//     restart via restartLog.
+//
+// The returned logChanMsg.cancel closes the underlying win, unblocking any
+// in-progress ReadLog and causing the goroutine to exit.  It is idempotent.
+func (ws *WinState) startLogChan() logChanMsg {
 	log := logger.L(ws.ctx)
 	log.Debug("opening log win")
 	w, err := acme.Open(ws.ID, nil)
 	if err != nil {
 		log.Error("open win for log", zap.Error(err))
-		return nil
+		return logChanMsg{}
 	}
-	log.Debug("opened log win")
+
+	seq, err := w.ReadSeq()
+	if err != nil {
+		log.Error("read acme seq", zap.Error(err))
+		w.CloseFiles()
+		return logChanMsg{}
+	}
+	if err := w.WriteSeq(seq); err != nil {
+		log.Error("write acme seq", zap.Error(err))
+		w.CloseFiles()
+		return logChanMsg{}
+	}
+	log.Debug("armed acme seq check", zap.Int("seq", seq))
+
+	var once sync.Once
+	cancel := func() { once.Do(w.CloseFiles) }
+
 	ch := make(chan *acme.WinLogEvent)
 	go func() {
-		defer w.CloseFiles()
+		defer cancel()
 		defer close(ch)
 		for {
 			e, err := w.ReadLog()
@@ -194,7 +232,7 @@ func (ws *WinState) startLogChan() <-chan *acme.WinLogEvent {
 			ch <- e
 		}
 	}()
-	return ch
+	return logChanMsg{initSeq: seq, ch: ch, cancel: cancel}
 }
 
 // ---- internal goroutine-owned helpers ----
@@ -222,15 +260,40 @@ func (ws *WinState) scheduleFlush() {
 }
 
 // doFlush writes the pending composition to acme and clears ws.pending.
+// On seq mismatch it restarts the log channel and keeps ws.pending so the
+// write is retried after the new channel initialises.
 // Must be called from within the window goroutine.
 func (ws *WinState) doFlush() {
 	if ws.pending == nil {
 		return
 	}
-	ws.diffAndWrite(ws.prevPalette, ws.pending.pal, ws.prevRuns, ws.pending.runs)
+	if ws.diffAndWrite(ws.prevPalette, ws.pending.pal, ws.prevRuns, ws.pending.runs) {
+		// Seq mismatch: an edit slipped in between arming and the write.
+		// Restart the log channel (re-reads and re-arms seq) and retry.
+		ws.restartLog()
+		return
+	}
 	ws.prevPalette = ws.pending.pal
 	ws.prevRuns = ws.pending.runs
 	ws.pending = nil
+}
+
+// restartLog cancels the current log reader goroutine and starts a new one,
+// which will re-read and re-arm acme's seq before opening the log.
+// Pending style data is kept so that doFlush retries once the new channel
+// delivers its logChanMsg.
+func (ws *WinState) restartLog() {
+	if ws.logCancel != nil {
+		ws.logCancel()
+		ws.logCancel = nil
+	}
+	ws.editCh = nil
+	ws.maybeStartLog()
+	// Reschedule flush so the retry runs after the new log goroutine has
+	// initialised (and re-armed acme's seq check).
+	if ws.pending != nil {
+		resetTimer(ws.flushTimer, coalesceDelay)
+	}
 }
 
 func resetTimer(t *time.Timer, d time.Duration) {
@@ -244,30 +307,34 @@ func resetTimer(t *time.Timer, d time.Duration) {
 }
 
 // diffAndWrite compares old and new compositions and writes the minimal
-// diff to acme.  Must be called from within the window goroutine.
-func (ws *WinState) diffAndWrite(oldPal, newPal []style.PaletteEntry, oldRuns, newRuns []style.StyleRun) {
+// diff to acme.  Returns true if acme rejected the write with "seq mismatch"
+// (a body edit arrived between the seq arm and this write), in which case
+// the caller should restart the log channel and retry.
+// Must be called from within the window goroutine.
+func (ws *WinState) diffAndWrite(oldPal, newPal []style.PaletteEntry, oldRuns, newRuns []style.StyleRun) bool {
 	if ws.win == nil {
-		return
+		return false
+	}
+	writeStyle := func(data []byte) bool {
+		if err := ws.win.Style(data); err != nil {
+			if strings.Contains(err.Error(), "seq mismatch") {
+				return true
+			}
+			logger.L(ws.ctx).Error("style write", zap.Error(err))
+		}
+		return false
 	}
 	if palettesEqual(oldPal, newPal) {
 		q0, q1, changed := diffRuns(oldRuns, newRuns)
 		if !changed {
-			return
+			return false
 		}
 		if err := ws.win.Addr("#%d,#%d", q0, q1); err != nil {
-			if err := ws.win.Style([]byte(style.Format(newPal, newRuns))); err != nil {
-				logger.L(ws.ctx).Error("full style write", zap.Error(err))
-			}
-			return
+			return writeStyle([]byte(style.Format(newPal, newRuns)))
 		}
-		if err := ws.win.Style([]byte(formatAt(newPal, newRuns, q0, q1))); err != nil {
-			logger.L(ws.ctx).Error("partial style write", zap.Error(err))
-		}
-		return
+		return writeStyle([]byte(formatAt(newPal, newRuns, q0, q1)))
 	}
-	if err := ws.win.Style([]byte(style.Format(newPal, newRuns))); err != nil {
-		logger.L(ws.ctx).Error("full style write", zap.Error(err))
-	}
+	return writeStyle([]byte(style.Format(newPal, newRuns)))
 }
 
 // maybeStartLog starts edit tracking for this window if it hasn't been started
@@ -276,7 +343,7 @@ func (ws *WinState) maybeStartLog() {
 	if ws.logChanCh != nil || ws.editCh != nil {
 		return // already started or starting
 	}
-	ws.logChanCh = make(chan (<-chan *acme.WinLogEvent), 1)
+	ws.logChanCh = make(chan logChanMsg, 1)
 	go func() { ws.logChanCh <- ws.startLogChan() }()
 }
 
