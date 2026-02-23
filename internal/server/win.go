@@ -119,8 +119,13 @@ func (ws *WinState) run() {
 	ws.flushTimer.Stop()
 
 	// Clear any stale styles from a previous acme-styles run.
+	// Re-arm the seq guard first: acme may still hold an armed position
+	// from the previous run which would cause the write to fail.
 	if ws.win != nil {
 		log.Debug("clearing stale styles")
+		if seq, err := ws.win.ReadSeq(); err == nil {
+			_ = ws.win.WriteSeq(seq) // best-effort; ignore race errors
+		}
 		if err := ws.win.Style(nil); err != nil {
 			log.Error("clear style", zap.Error(err))
 		}
