@@ -59,7 +59,23 @@ func main() {
 	ctx = logger.NewContext(ctx, l)
 
 	s := server.NewServer(cfg, ctx)
-	go watchLog(s)
+
+	// Connect to acme before creating the service socket.  The socket's
+	// appearance is the readiness signal for dependent launchd agents
+	// (acme-lsp, acme-treesitter, …): if we create it before the acme
+	// connection is established the socket reappears too quickly on restart
+	// for launchd to detect the gap and cycle those dependents.
+	wins, err := acme.Windows()
+	if err != nil {
+		l.Fatal("acme.Windows", zap.Error(err))
+	}
+	for _, w := range wins {
+		s.AddWin(w.ID)
+	}
+	lr, err := acme.Log()
+	if err != nil {
+		l.Fatal("acme.Log", zap.Error(err))
+	}
 
 	conn, cleanup, err := listen(srvPath)
 	if err != nil {
@@ -69,6 +85,8 @@ func main() {
 		<-ctx.Done()
 		cleanup()
 	}()
+
+	go watchLog(lr, s)
 
 	l.Info("serving", zap.String("path", srvPath))
 	(&fsServer{s: s}).buildSrv9p().Serve(conn, conn)
@@ -84,23 +102,12 @@ func main() {
 	}
 }
 
-// watchLog seeds window state from acme and then streams opens/closes.
-func watchLog(s *server.Server) {
+// watchLog streams acme log events into s until the connection closes or
+// the server context is cancelled.  The Acme connection and initial window
+// seeding are done in main before the service socket is created.
+func watchLog(lr *acme.LogReader, s *server.Server) {
 	ctx := s.Ctx()
 	l := logger.L(ctx)
-
-	wins, err := acme.Windows()
-	if err != nil {
-		l.Fatal("acme.Windows", zap.Error(err))
-	}
-	for _, w := range wins {
-		s.AddWin(w.ID)
-	}
-
-	lr, err := acme.Log()
-	if err != nil {
-		l.Fatal("acme.Log", zap.Error(err))
-	}
 	defer lr.Close()
 
 	type logResult struct {
