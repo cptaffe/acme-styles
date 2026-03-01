@@ -11,3 +11,5 @@ require (
 	go.uber.org/zap v1.27.1 // indirect
 	golang.org/x/sys v0.41.0 // indirect
 )
+
+replace 9fans.net/go => ../9fans-go

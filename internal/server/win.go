@@ -34,6 +34,12 @@ const coalesceDelay = 20 * time.Millisecond
 // run() goroutine (e.g. one stuck in a slow 9P call at startup).
 const callTimeout = 5 * time.Second
 
+// doFlushTimeout is the maximum time the run() goroutine will wait for a
+// doFlushResult goroutine to complete before closing the acme connection to
+// unblock it.  Chosen to be longer than callTimeout so that a legitimately
+// slow acme (e.g. repainting a large window) is not prematurely killed.
+const doFlushTimeout = 15 * time.Second
+
 // flushMsg is a composed palette+run result waiting to be written to acme.
 type flushMsg struct {
 	pal  []style.PaletteEntry
@@ -64,6 +70,11 @@ type WinState struct {
 	srv    *Server
 
 	// Owned by run() — do not access from other goroutines.
+	//
+	// fs is the private acme Fsys used by ws.win.  It is kept separately
+	// so that a stuck doFlushResult goroutine can be unblocked by calling
+	// fs.Close() without disturbing other windows' defaultFsys connections.
+	fs          *acme.Fsys
 	win         *acme.Win
 	layers      []*Layer
 	nextID      int
@@ -102,19 +113,36 @@ func (ws *WinState) submit(fn func(*WinState)) {
 // call enqueues fn and blocks until it has run, ctx is cancelled, or
 // callTimeout elapses.  Returns true if fn ran to completion, false if the
 // context was cancelled or the timeout elapsed.
+//
+// Unlike submit, call does not block indefinitely when cmdCh is full: it
+// uses a select with callTimeout so that 9P handlers always time out cleanly
+// even when the window goroutine is stuck in a slow 9P call and cmdCh is
+// saturated with earlier timed-out call closures.
 func (ws *WinState) call(fn func(*WinState)) bool {
 	done := make(chan struct{})
-	ws.submit(func(ws *WinState) {
+	wrapped := func(ws *WinState) {
 		fn(ws)
 		close(done)
-	})
+	}
+	// Phase 1: enqueue.  Timeout if cmdCh is full (goroutine unresponsive).
+	select {
+	case ws.cmdCh <- wrapped:
+	case <-ws.ctx.Done():
+		return false
+	case <-time.After(callTimeout):
+		logger.L(ws.ctx).Warn("call timed out; window goroutine unresponsive",
+			zap.String("phase", "enqueue"))
+		return false
+	}
+	// Phase 2: wait for fn to run.
 	select {
 	case <-done:
 		return true
 	case <-ws.ctx.Done():
 		return false
 	case <-time.After(callTimeout):
-		logger.L(ws.ctx).Warn("call timed out; window goroutine unresponsive")
+		logger.L(ws.ctx).Warn("call timed out; window goroutine unresponsive",
+			zap.String("phase", "execute"))
 		return false
 	}
 }
@@ -182,7 +210,7 @@ func (ws *WinState) run() {
 				ws.seq = e.Q0
 			case 'I':
 				ws.seq++
-				ws.applyInsert(e.Q0, e.Q1)
+				ws.applyInsert(e.Q0, e.Q1-e.Q0) // Q1 is now endpoint; count = Q1-Q0
 			case 'D':
 				ws.seq++
 				ws.applyDelete(e.Q0, e.Q1)
@@ -190,7 +218,64 @@ func (ws *WinState) run() {
 
 		case <-ws.flushTimer.C:
 			if ws.pending != nil {
-				ws.doFlush()
+				// Run diffAndWrite in a goroutine so that the run() select
+				// loop remains unblocked.  If the goroutine takes longer
+				// than doFlushTimeout we close the private acme connection
+				// to unblock whatever 9P call it is stuck in, then wait for
+				// it to exit and reopen the connection.
+				//
+				// Capture ws.win before launching: the timeout path may set
+				// ws.win = nil (after waiting for the goroutine), and passing
+				// win explicitly avoids a race on the ws.win field.
+				capturedWin := ws.win
+				resultCh := make(chan flushResult, 1)
+				go func() { resultCh <- ws.doFlushResult(capturedWin) }()
+				select {
+				case result := <-resultCh:
+					ws.handleFlushResult(result)
+				case <-ws.ctx.Done():
+					// Closing the connection unblocks the goroutine quickly.
+					if ws.fs != nil {
+						ws.fs.Close()
+					}
+					select {
+					case <-resultCh:
+					case <-time.After(500 * time.Millisecond):
+					}
+					ws.flushTimer.Stop()
+					if ws.win != nil {
+						ws.win.CloseFiles()
+						ws.win = nil
+					}
+					if ws.fs != nil {
+						ws.fs.Close()
+						ws.fs = nil
+					}
+					return
+				case <-time.After(doFlushTimeout):
+					log.Warn("doFlush timed out; closing acme connection to unblock goroutine")
+					// Close the private connection.  The goroutine's in-flight
+					// 9P call will get an error and return flushConnErr shortly.
+					if ws.fs != nil {
+						ws.fs.Close()
+						// Do not nil ws.fs yet; the goroutine still holds a
+						// reference to ws.win (via the stack frame), so we wait
+						// for it to exit before we modify ws.
+					}
+					// Wait for the goroutine (expect a fast exit after close).
+					select {
+					case <-resultCh:
+					case <-time.After(500 * time.Millisecond):
+					}
+					// Now the goroutine has exited.  Safely update ws.
+					ws.fs = nil
+					ws.win = nil
+					// Try to restore the connection so future flushes work.
+					ws.reopenWin()
+					if ws.win != nil {
+						resetTimer(ws.flushTimer, coalesceDelay)
+					}
+				}
 			}
 
 		case <-ws.ctx.Done():
@@ -198,6 +283,10 @@ func (ws *WinState) run() {
 			if ws.win != nil {
 				ws.win.CloseFiles()
 				ws.win = nil
+			}
+			if ws.fs != nil {
+				ws.fs.Close()
+				ws.fs = nil
 			}
 			return
 		}
@@ -320,13 +409,25 @@ func (ws *WinState) scheduleFlush() {
 	resetTimer(ws.flushTimer, coalesceDelay)
 }
 
-// doFlush writes the pending composition to acme and clears ws.pending.
+// doFlushResult calls diffAndWrite with the current pending composition and
+// returns the result.  It is safe to call from a goroutine launched by run()
+// because it only reads ws fields (prevPalette, prevRuns, pending, seq) that
+// run() does not touch while the goroutine is in flight (run() is blocked
+// waiting for the result channel), and uses the win pointer that was captured
+// before the goroutine was launched.
+//
+// win is passed explicitly so that the timeout path in run() can safely set
+// ws.win = nil without racing against this goroutine's accesses to win.
+//
+// Must only be called when ws.pending != nil.
+func (ws *WinState) doFlushResult(win *acme.Win) flushResult {
+	return ws.diffAndWrite(ws.prevPalette, ws.pending.pal, ws.prevRuns, ws.pending.runs, win)
+}
+
+// handleFlushResult applies the outcome of doFlushResult to ws.
 // Must be called from within the window goroutine.
-func (ws *WinState) doFlush() {
-	if ws.pending == nil {
-		return
-	}
-	switch ws.diffAndWrite(ws.prevPalette, ws.pending.pal, ws.prevRuns, ws.pending.runs) {
+func (ws *WinState) handleFlushResult(result flushResult) {
+	switch result {
 	case flushOK:
 		ws.prevPalette = ws.pending.pal
 		ws.prevRuns = ws.pending.runs
@@ -389,16 +490,19 @@ func isConnErr(err error) bool {
 // mismatch" (caller should retry after next I/D), flushConnErr if the
 // connection is broken (caller should reopen ws.win and retry), or
 // flushOK on success.
-// Must be called from within the window goroutine.
-func (ws *WinState) diffAndWrite(oldPal, newPal []style.PaletteEntry, oldRuns, newRuns []style.StyleRun) flushResult {
-	if ws.win == nil {
+//
+// win must be the acme.Win to use; it is passed explicitly so that goroutine
+// callers can capture it before launch, avoiding a race with the timeout
+// path that sets ws.win = nil.
+func (ws *WinState) diffAndWrite(oldPal, newPal []style.PaletteEntry, oldRuns, newRuns []style.StyleRun, win *acme.Win) flushResult {
+	if win == nil {
 		return flushConnErr
 	}
 	log := logger.L(ws.ctx)
 	writeStyle := func(data []byte) flushResult {
 		// Re-arm immediately before writing so the check only fires if an
 		// edit races in the tiny window between WriteSeq and Style.
-		if err := ws.win.WriteSeq(ws.seq); err != nil {
+		if err := win.WriteSeq(ws.seq); err != nil {
 			if errors.Is(err, acme.ErrSeqMismatch) {
 				return flushSeqMismatch
 			}
@@ -408,7 +512,7 @@ func (ws *WinState) diffAndWrite(oldPal, newPal []style.PaletteEntry, oldRuns, n
 			}
 			log.Error("write seq", zap.Error(err))
 		}
-		if err := ws.win.Style(data); err != nil {
+		if err := win.Style(data); err != nil {
 			if errors.Is(err, acme.ErrSeqMismatch) {
 				return flushSeqMismatch
 			}
@@ -428,7 +532,7 @@ func (ws *WinState) diffAndWrite(oldPal, newPal []style.PaletteEntry, oldRuns, n
 		data := []byte(formatAt(newPal, newRuns, q0, q1))
 		log.Debug("flush partial", zap.Int("q0", q0), zap.Int("q1", q1),
 			zap.Int("oldRuns", len(oldRuns)), zap.Int("newRuns", len(newRuns)))
-		if err := ws.win.Addr("#%d,#%d", q0, q1); err != nil {
+		if err := win.Addr("#%d,#%d", q0, q1); err != nil {
 			if isConnErr(err) {
 				log.Error("addr write: connection error", zap.Error(err))
 				return flushConnErr
@@ -445,13 +549,17 @@ func (ws *WinState) diffAndWrite(oldPal, newPal []style.PaletteEntry, oldRuns, n
 }
 
 // reopenWin closes the broken acme connection and opens a fresh one.
-// On success ws.win is set; on failure ws.win is nil.
+// On success ws.win and ws.fs are set; on failure they are nil.
 // Must be called from within the window goroutine.
 func (ws *WinState) reopenWin() {
 	log := logger.L(ws.ctx)
 	if ws.win != nil {
 		ws.win.CloseFiles()
 		ws.win = nil
+	}
+	if ws.fs != nil {
+		ws.fs.Close()
+		ws.fs = nil
 	}
 	f, err := acme.Mount()
 	if err != nil {
@@ -461,6 +569,7 @@ func (ws *WinState) reopenWin() {
 	w, err := f.Open(ws.ID, nil)
 	if err != nil {
 		log.Error("reopen acme window after reconnect", zap.Error(err))
+		f.Close()
 		return
 	}
 	// Re-arm the seq guard on the fresh connection so the next style
@@ -468,6 +577,7 @@ func (ws *WinState) reopenWin() {
 	if seq, err := w.ReadSeq(); err == nil {
 		_ = w.WriteSeq(seq)
 	}
+	ws.fs = f
 	ws.win = w
 	log.Info("reconnected to acme")
 }

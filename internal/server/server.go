@@ -65,10 +65,21 @@ func (s *Server) AddWin(id int) *WinState {
 	ctx = logger.NewContext(ctx, logger.L(s.ctx).With(zap.Int("window", id)))
 
 	logger.L(ctx).Debug("opening acme window")
-	awin, err := acme.Open(id, nil)
-	if err != nil {
+	// Use a per-window private acme connection so that a stuck doFlush
+	// goroutine can be unblocked by closing the connection without
+	// affecting any other window's log reader (which uses defaultFsys).
+	var afs *acme.Fsys
+	var awin *acme.Win
+	if fs, err := acme.Mount(); err != nil {
+		logger.L(ctx).Error("mount acme", zap.Error(err))
+		// afs/awin remain nil; run() handles nil win gracefully.
+	} else if w, err := fs.Open(id, nil); err != nil {
 		logger.L(ctx).Error("open acme window", zap.Error(err))
-		// awin is nil; run() handles nil win gracefully.
+		fs.Close()
+		// awin remains nil; afs is discarded.
+	} else {
+		afs = fs
+		awin = w
 	}
 	logger.L(ctx).Debug("opened acme window", zap.Bool("ok", awin != nil))
 
@@ -78,6 +89,7 @@ func (s *Server) AddWin(id int) *WinState {
 		cancel: cancel,
 		cmdCh:  make(chan func(*WinState), 64),
 		srv:    s,
+		fs:     afs,
 		win:    awin,
 		nextID: 1,
 	}
@@ -89,6 +101,9 @@ func (s *Server) AddWin(id int) *WinState {
 		cancel()
 		if awin != nil {
 			awin.CloseFiles()
+		}
+		if afs != nil {
+			afs.Close()
 		}
 		return nil
 	}
