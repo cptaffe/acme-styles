@@ -796,6 +796,22 @@ func (ws *WinState) SetLayerName(layID int, name string) {
 	})
 }
 
+// ClearAllLayers empties every layer's palette and runs, then schedules a
+// flush.  Called when acme reports a "get" event for this window: the body
+// has been fully replaced via textreset+fileload, which bypasses the edit
+// log, so every layer's byte-offset spans are now stale and must not appear
+// in any future composition — not even transiently while individual tools
+// (treesitter, acme-lsp, highlight) re-compute their own layers.
+func (ws *WinState) ClearAllLayers() {
+	ws.submit(func(ws *WinState) {
+		for _, l := range ws.layers {
+			l.Palette = nil
+			l.Runs = nil
+		}
+		ws.scheduleFlush()
+	})
+}
+
 // ClearLayer empties a layer's palette and runs, then schedules a flush.
 func (ws *WinState) ClearLayer(layID int) {
 	ws.submit(func(ws *WinState) {

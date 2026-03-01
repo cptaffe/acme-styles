@@ -140,6 +140,15 @@ func watchLog(lr *acme.LogReader, s *server.Server) {
 				s.AddWin(res.ev.ID)
 			case "del":
 				s.DelWin(res.ev.ID)
+			case "get":
+				// The body was fully replaced via textreset+fileload, which
+				// bypasses the per-window edit log.  Every layer's spans are
+				// now at wrong offsets.  Clear them all so no stale data from
+				// a slow (acme-lsp) or non-seq-aware (highlight) layer leaks
+				// into a future composition.
+				if ws := s.GetWin(res.ev.ID); ws != nil {
+					ws.ClearAllLayers()
+				}
 			}
 			readNext()
 		}
