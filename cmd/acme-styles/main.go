@@ -137,6 +137,15 @@ func watchLog(lr *acme.LogReader, s *server.Server) {
 			}
 			switch res.ev.Op {
 			case "new":
+				// Treat "new" as an implicit del+add for IDs that already
+				// exist.  If acme restarted without a clean shutdown (e.g.
+				// under a debugger where the 9p socket stays live), the
+				// compositor never receives "del" events for the old windows,
+				// so stale WinState with wrong ws.seq values accumulates for
+				// recycled IDs.  Evicting the old state here ensures the
+				// compositor always starts fresh for each acme window
+				// lifetime.
+				s.DelWin(res.ev.ID)
 				s.AddWin(res.ev.ID)
 			case "del":
 				s.DelWin(res.ev.ID)
