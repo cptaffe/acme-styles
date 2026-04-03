@@ -172,6 +172,38 @@ func (sl *StyleLayer) Apply(seq int, entries []Entry) error {
 	return nil
 }
 
+// WriteWithSeq arms acme-styles' seq guard (like Apply) and then writes
+// pre-formatted text (palette lines + run lines) to the style file.  Use this
+// when the tool wants to supply its own palette alongside seq-guarded runs.
+func (sl *StyleLayer) WriteWithSeq(seq int, text string) error {
+	if sl == nil {
+		return nil
+	}
+	if text == "" {
+		sl.Clear()
+		return nil
+	}
+	fs, err := defaultFsys()
+	if err != nil {
+		return err
+	}
+	if err := sl.writeSeq(fs, seq); err != nil {
+		return err
+	}
+	fid, err := fs.Open(fmt.Sprintf("%d/layers/%d/style", sl.WinID, sl.LayerID), plan9.OWRITE)
+	if err != nil {
+		return err
+	}
+	defer fid.Close()
+	if _, err := fid.Write([]byte(text)); err != nil {
+		if err.Error() == "seq mismatch" {
+			return ErrSeqMismatch
+		}
+		return err
+	}
+	return nil
+}
+
 // Write sends pre-formatted layer text directly to the compositor.
 // The format mirrors the acme-styles wire format: optional palette lines
 // starting with ':' (e.g. ":keyword fg=#569cd6 bold") followed by run

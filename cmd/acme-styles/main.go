@@ -6,18 +6,18 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"syscall"
 	"time"
 
 	"9fans.net/go/acme"
-	"9fans.net/go/plan9/client"
 	"github.com/cptaffe/acme-styles/internal/server"
 	"github.com/cptaffe/acme-styles/logger"
+	"github.com/cptaffe/p9srv"
 	"go.uber.org/zap"
 )
 
 func main() {
 	stylesFile := flag.String("styles", "", "master palette file (new :name format)")
-	srv := flag.String("srv", "", "service path (default: $NAMESPACE/acme-styles)")
 	verbose := flag.Bool("v", false, "verbose logging")
 	flag.Parse()
 
@@ -34,13 +34,6 @@ func main() {
 	zap.ReplaceGlobals(l)
 	defer l.Sync() //nolint:errcheck
 
-	// client.Namespace() returns /srv on Plan 9 and the $NAMESPACE dir
-	// on other systems, so this default is correct on both.
-	srvPath := *srv
-	if srvPath == "" {
-		srvPath = client.Namespace() + "/acme-styles"
-	}
-
 	var cfg server.Config
 	if *stylesFile != "" {
 		data, err := os.ReadFile(*stylesFile)
@@ -54,7 +47,7 @@ func main() {
 			zap.String("path", *stylesFile))
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), shutdownSignals...)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	ctx = logger.NewContext(ctx, l)
 
@@ -77,9 +70,9 @@ func main() {
 		l.Fatal("acme.Log", zap.Error(err))
 	}
 
-	conn, cleanup, err := listen(srvPath)
+	conn, cleanup, err := p9srv.Post("acme-styles")
 	if err != nil {
-		l.Fatal("listen", zap.String("path", srvPath), zap.Error(err))
+		l.Fatal("listen", zap.Error(err))
 	}
 	go func() {
 		<-ctx.Done()
@@ -88,7 +81,7 @@ func main() {
 
 	go watchLog(lr, s)
 
-	l.Info("serving", zap.String("path", srvPath))
+	l.Info("serving", zap.String("path", p9srv.ServicePath("acme-styles")))
 	(&fsServer{s: s}).buildSrv9p().Serve(conn, conn)
 
 	l.Info("shutting down; waiting for window goroutines")
