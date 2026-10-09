@@ -140,6 +140,9 @@ func watchLog(lr *acme.LogReader, s *server.Server) {
 				// lifetime.
 				s.DelWin(res.ev.ID)
 				s.AddWin(res.ev.ID)
+			case "zerox":
+				// Zerox creates a copy with a fresh window ID; just register it.
+				s.AddWin(res.ev.ID)
 			case "del":
 				s.DelWin(res.ev.ID)
 			case "get":
