@@ -222,6 +222,8 @@ type fidAux struct {
 	hasAddr bool
 	addrQ0  int
 	addrQ1  int
+	// seqGuard is the window seq verified at the first style write, or -1.
+	seqGuard int
 }
 
 // buildSrv9p constructs the srv9p.Server whose callbacks implement the
@@ -230,7 +232,7 @@ func (fs *fsServer) buildSrv9p() *srv9p.Server {
 	return &srv9p.Server{
 		Attach: func(ctx context.Context, fid, _ *srv9p.Fid, _, _ string) (plan9.Qid, error) {
 			qid := fs.makeQID(ftRoot, 0, 0)
-			fid.SetAux(&fidAux{ft: ftRoot})
+			fid.SetAux(&fidAux{ft: ftRoot, seqGuard: -1})
 			fid.SetQid(qid)
 			return qid, nil
 		},
@@ -272,7 +274,7 @@ func (fs *fsServer) srvWalk(ctx context.Context, fid, newfid *srv9p.Fid, names [
 	}
 
 	// Point newfid at the last successfully reached position.
-	newfid.SetAux(&fidAux{ft: curFt, winID: curWin, layID: curLay})
+	newfid.SetAux(&fidAux{ft: curFt, winID: curWin, layID: curLay, seqGuard: -1})
 	return qids, nil
 }
 
@@ -428,9 +430,11 @@ func (fs *fsServer) srvWrite(ctx context.Context, fid *srv9p.Fid, data []byte, o
 		// a stale write is rejected before any data is accumulated.
 		if len(a.wbuf) == 0 {
 			if w := fs.s.GetWin(a.winID); w != nil {
-				if err := w.ConsumeSeqCheck(a.layID); err != nil {
+				guard, err := w.ConsumeSeqCheck(a.layID)
+				if err != nil {
 					return 0, err
 				}
+				a.seqGuard = guard
 			}
 		}
 		// Accumulate all writes; parse and apply atomically at Clunk.
@@ -481,8 +485,8 @@ func (fs *fsServer) srvClunk(fid *srv9p.Fid) {
 				absRuns = append(absRuns, abs)
 			}
 		}
-		w.SpliceLayerStyle(a.layID, palette, absRuns, a.addrQ0, a.addrQ1)
+		w.SpliceLayerStyle(a.layID, palette, absRuns, a.addrQ0, a.addrQ1, a.seqGuard)
 	} else {
-		w.SetLayerStyle(a.layID, palette, runs)
+		w.SetLayerStyle(a.layID, palette, runs, a.seqGuard)
 	}
 }

@@ -572,11 +572,6 @@ func (ws *WinState) reopenWin() {
 		f.Close()
 		return
 	}
-	// Re-arm the seq guard on the fresh connection so the next style
-	// write passes the check.
-	if seq, err := w.ReadSeq(); err == nil {
-		_ = w.WriteSeq(seq)
-	}
 	ws.fs = f
 	ws.win = w
 	log.Info("reconnected to acme")
@@ -760,28 +755,32 @@ func (ws *WinState) SetSeqCheck(layID int, check int) {
 }
 
 // ConsumeSeqCheck verifies the seq guard for layID and clears it.
-// Returns "seq mismatch" if the guard was armed and ws.seq != seqCheck,
-// nil otherwise (including when no guard was armed).
+// Returns "seq mismatch" if the guard was armed and ws.seq != seqCheck.
+// Otherwise it returns the verified seq, or -1 if no guard was armed; pass
+// that to SetLayerStyle or SpliceLayerStyle so that runs are dropped if an
+// edit arrives before they are stored.
 // Called on the first Write to a style fid to reject stale writes eagerly.
-func (ws *WinState) ConsumeSeqCheck(layID int) error {
+func (ws *WinState) ConsumeSeqCheck(layID int) (int, error) {
 	var mismatch bool
+	guard := -1
 	if !ws.call(func(ws *WinState) {
 		for _, l := range ws.layers {
 			if l.ID == layID {
 				if l.seqArmed {
 					mismatch = ws.seq != l.seqCheck
 					l.seqArmed = false
+					guard = ws.seq
 				}
 				return
 			}
 		}
 	}) {
-		return fmt.Errorf("call timeout")
+		return -1, fmt.Errorf("call timeout")
 	}
 	if mismatch {
-		return fmt.Errorf("seq mismatch")
+		return -1, fmt.Errorf("seq mismatch")
 	}
-	return nil
+	return guard, nil
 }
 
 // SetLayerName renames a layer.
@@ -841,8 +840,15 @@ func (ws *WinState) DelLayer(layID int) {
 
 // SetLayerStyle replaces a layer's palette and runs in full, then schedules
 // a flush.  Called at clunk of an ftStyle fid opened without an addr.
-func (ws *WinState) SetLayerStyle(layID int, palette []style.PaletteEntry, runs []style.StyleRun) {
+//
+// If guard >= 0 the update is dropped when ws.seq has moved past it: the runs
+// were computed for an older body, and the client re-highlights after the
+// edit.
+func (ws *WinState) SetLayerStyle(layID int, palette []style.PaletteEntry, runs []style.StyleRun, guard int) {
 	ws.submit(func(ws *WinState) {
+		if guard >= 0 && ws.seq != guard {
+			return
+		}
 		for _, l := range ws.layers {
 			if l.ID == layID {
 				l.Palette = palette
@@ -858,8 +864,12 @@ func (ws *WinState) SetLayerStyle(layID int, palette []style.PaletteEntry, runs 
 // that overlap [q0, q1), inserts absRuns in their place, merges palette
 // entries by name, then schedules a flush.  Called at clunk of an ftStyle fid
 // opened with an addr.
-func (ws *WinState) SpliceLayerStyle(layID int, palette []style.PaletteEntry, absRuns []style.StyleRun, q0, q1 int) {
+// guard is as for SetLayerStyle.
+func (ws *WinState) SpliceLayerStyle(layID int, palette []style.PaletteEntry, absRuns []style.StyleRun, q0, q1, guard int) {
 	ws.submit(func(ws *WinState) {
+		if guard >= 0 && ws.seq != guard {
+			return
+		}
 		for _, l := range ws.layers {
 			if l.ID != layID {
 				continue
