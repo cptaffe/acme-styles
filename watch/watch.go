@@ -98,9 +98,15 @@ func Windows(ctx context.Context) (<-chan WindowInfo, error) {
 		ch <- WindowInfo{ID: w.ID, Name: w.Name}
 	}
 
+	// Closing the reader on cancellation unblocks a pending lr.Read.
+	var closeOnce sync.Once
+	closeLog := func() { closeOnce.Do(func() { lr.Close() }) }
+	stop := context.AfterFunc(ctx, closeLog)
+
 	go func() {
 		defer close(ch)
-		defer lr.Close()
+		defer stop()
+		defer closeLog()
 		for {
 			ev, err := lr.Read()
 			if err != nil {
