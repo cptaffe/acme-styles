@@ -235,13 +235,23 @@ func Watch(ctx context.Context, id int, name string) (*WinWatcher, error) {
 // ---- Body helpers ----
 
 // ReadAt performs a seq-guarded ReadBody on win.  It writes seq to arm acme's
-// edit-sequence guard, then reads the body.  Returns acme.ErrSeqMismatch if
-// an edit raced the read; the caller should re-seek and retry.
+// edit-sequence guard, then reads the body, whose open takes the guard.
+// Returns acme.ErrSeqMismatch if the body is no longer at seq; the caller
+// should read the seq again and retry.
 func ReadAt(win *acme.Win, seq int) ([]byte, error) {
 	if err := win.WriteSeq(seq); err != nil {
 		return nil, err
 	}
 	return win.ReadBody()
+}
+
+// openLogAt opens win's log so that it starts at seq: it arms the guard with
+// seq and opens the log at once, before any other guarded open can take it.
+func openLogAt(win *acme.Win, seq int) error {
+	if err := win.WriteSeq(seq); err != nil {
+		return err
+	}
+	return win.OpenLog()
 }
 
 // Apply applies one incremental log event to *body.  For 'I' events the text
@@ -314,30 +324,15 @@ func (w *WinWatcher) run(ctx context.Context, win *acme.Win, lr *acme.LogReader)
 	defer lr.Close()
 	defer w.cancel()
 
-	// seekLog calls ReadWriteSeq, retrying immediately on ErrSeqMismatch.
-	seekLog := func() (int, bool) {
-		for {
-			seq, err := win.ReadWriteSeq()
-			if err == nil {
-				return seq, true
-			}
-			if !errors.Is(err, acme.ErrSeqMismatch) {
-				return 0, false
-			}
-		}
-	}
-
 	// doReadAt performs a seq-guarded ReadBody at seq.  On ErrSeqMismatch it
-	// re-seeks once and retries.  Returns (body, matchedSeq, ok).
+	// retries once at the current seq.  Returns (body, matchedSeq, ok).
 	doReadAt := func(seq int) ([]byte, int, bool) {
 		body, err := ReadAt(win, seq)
 		if err != nil {
 			if errors.Is(err, acme.ErrSeqMismatch) {
-				newSeq, ok := seekLog()
-				if !ok {
+				if seq, err = win.ReadSeq(); err != nil {
 					return nil, 0, false
 				}
-				seq = newSeq
 				body, err = ReadAt(win, seq)
 			}
 			if err != nil {
@@ -347,13 +342,19 @@ func (w *WinWatcher) run(ctx context.Context, win *acme.Win, lr *acme.LogReader)
 		return body, seq, true
 	}
 
-	// Initialise: seek and read the body.
-	initSeq, ok := seekLog()
-	if !ok {
+	// Initialise: read the body at the current seq, then open the log at
+	// that seq.  The body read takes the guard it arms, so the log needs
+	// its own; opening the log now (not lazily at the first ReadLog) makes
+	// it start at initSeq and deliver every edit after the body read.
+	initSeq, err := win.ReadSeq()
+	if err != nil {
 		return
 	}
 	initBody, initSeq, ok := doReadAt(initSeq)
 	if !ok {
+		return
+	}
+	if err := openLogAt(win, initSeq); err != nil {
 		return
 	}
 	w.setBodySeq(initBody, initSeq)
@@ -376,17 +377,14 @@ func (w *WinWatcher) run(ctx context.Context, win *acme.Win, lr *acme.LogReader)
 			e, err := win.ReadLog()
 			if err != nil {
 				if errors.Is(err, acme.ErrSeqMismatch) {
+					// The start position was no longer in acme's log;
+					// reopen at the current seq and have run() re-read.
 					win.Reset()
-					for {
-						newSeq, err2 := win.ReadWriteSeq()
-						if err2 == nil {
-							localSeq = newSeq
-							break
-						}
-						if !errors.Is(err2, acme.ErrSeqMismatch) {
-							return
-						}
+					newSeq, err := win.ReadSeq()
+					if err != nil || openLogAt(win, newSeq) != nil {
+						return
 					}
+					localSeq = newSeq
 					select {
 					case logCh <- logMsg{seq: localSeq, edit: nil}:
 					case <-ctx.Done():
