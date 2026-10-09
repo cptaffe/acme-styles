@@ -84,17 +84,22 @@ type WindowInfo struct {
 // a single acme/log reader internally.  The channel is closed when ctx is
 // cancelled or the log reader fails.
 func Windows(ctx context.Context) (<-chan WindowInfo, error) {
-	wins, err := acme.Windows()
-	if err != nil {
-		return nil, fmt.Errorf("watch: acme.Windows: %w", err)
-	}
+	// Open the log first so that a window created while listing is not
+	// missed; its log event is then dropped as a duplicate below.
 	lr, err := acme.Log()
 	if err != nil {
 		return nil, fmt.Errorf("watch: acme.Log: %w", err)
 	}
+	wins, err := acme.Windows()
+	if err != nil {
+		lr.Close()
+		return nil, fmt.Errorf("watch: acme.Windows: %w", err)
+	}
 
 	ch := make(chan WindowInfo, len(wins)+16)
+	listed := make(map[int]bool, len(wins))
 	for _, w := range wins {
+		listed[w.ID] = true
 		ch <- WindowInfo{ID: w.ID, Name: w.Name}
 	}
 
@@ -112,7 +117,7 @@ func Windows(ctx context.Context) (<-chan WindowInfo, error) {
 			if err != nil {
 				return
 			}
-			if ev.Op != "new" && ev.Op != "zerox" {
+			if ev.Op != "new" && ev.Op != "zerox" || listed[ev.ID] {
 				continue
 			}
 			select {
@@ -307,6 +312,7 @@ func (w *WinWatcher) run(ctx context.Context, win *acme.Win, lr *acme.LogReader)
 	defer close(w.events)
 	defer win.CloseFiles()
 	defer lr.Close()
+	defer w.cancel()
 
 	// seekLog calls ReadWriteSeq, retrying immediately on ErrSeqMismatch.
 	seekLog := func() (int, bool) {
@@ -437,6 +443,11 @@ func (w *WinWatcher) run(ctx context.Context, win *acme.Win, lr *acme.LogReader)
 				case <-ctx.Done():
 				}
 				return
+			}
+			if msg.edit != nil && msg.seq <= currentSeq {
+				// Queued before the last body re-read, which already
+				// includes it.
+				continue
 			}
 			currentSeq = msg.seq
 
