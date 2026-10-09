@@ -161,5 +161,3 @@ func watchLog(lr *acme.LogReader, s *server.Server) {
 		}
 	}
 }
-
-

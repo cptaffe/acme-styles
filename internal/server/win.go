@@ -20,9 +20,9 @@ import (
 type flushResult int
 
 const (
-	flushOK         flushResult = iota // write succeeded; update prevRuns
-	flushSeqMismatch                   // acme rejected: edit raced; retry after next I/D
-	flushConnErr                       // acme connection dead; reopen ws.win and retry
+	flushOK          flushResult = iota // write succeeded; update prevRuns
+	flushSeqMismatch                    // acme rejected: edit raced; retry after next I/D
+	flushConnErr                        // acme connection dead; reopen ws.win and retry
 )
 
 // coalesceDelay is the window during which multiple flush triggers are batched
@@ -902,4 +902,3 @@ func (ws *WinState) SpliceLayerStyle(layID int, palette []style.PaletteEntry, ab
 		ws.scheduleFlush()
 	})
 }
-

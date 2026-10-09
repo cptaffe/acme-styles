@@ -37,7 +37,7 @@ func adjustRunsDelete(runs []style.StyleRun, q0, q1 int) []style.StyleRun {
 			}
 		case r.End > q1:
 			out = append(out, style.StyleRun{Name: r.Name, Start: q0, End: r.End - n})
-		// completely inside deletion: discard
+			// completely inside deletion: discard
 		}
 	}
 	return out
