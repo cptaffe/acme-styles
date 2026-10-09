@@ -40,6 +40,10 @@ const callTimeout = 5 * time.Second
 // slow acme (e.g. repainting a large window) is not prematurely killed.
 const doFlushTimeout = 15 * time.Second
 
+// logRestartDelay is how long run waits before reopening a window's log
+// after it closed without the window being deleted.
+const logRestartDelay = time.Second
+
 // flushMsg is a composed palette+run result waiting to be written to acme.
 type flushMsg struct {
 	pal  []style.PaletteEntry
@@ -156,14 +160,12 @@ func (ws *WinState) run() {
 	ws.flushTimer = time.NewTimer(coalesceDelay)
 	ws.flushTimer.Stop()
 
-	// Clear any stale styles from a previous acme-styles run.
-	// Re-arm the seq guard first: acme may still hold an armed position
-	// from the previous run which would cause the write to fail.
+	// Clear any stale styles from a previous acme-styles run.  Arm the
+	// guard at the current seq first: an acme that predates addr-style seq
+	// scoping may still hold a stale guard that would fail the style open.
 	if ws.win != nil {
 		log.Debug("clearing stale styles")
-		if seq, err := ws.win.ReadSeq(); err == nil {
-			_ = ws.win.WriteSeq(seq) // best-effort; ignore race errors
-		}
+		_, _ = ws.win.ReadWriteSeq() // best-effort
 		if err := ws.win.Style(nil); err != nil {
 			log.Error("clear style", zap.Error(err))
 		}
@@ -196,17 +198,22 @@ func (ws *WinState) run() {
 
 		case e, ok := <-ws.editCh:
 			if !ok {
-				// Log file closed — window will be deleted shortly via the
-				// global acme log.  Stop tracking edits; keep running so that
-				// in-flight commands still execute.
+				// Log file closed.  If the window was deleted, "del" on the
+				// global log cancels ctx shortly.  Otherwise (a read error)
+				// restart edit tracking, or ws.seq would freeze and every
+				// guarded style write would be rejected from now on.
 				ws.editCh = nil
+				time.AfterFunc(logRestartDelay, func() {
+					ws.submit(func(ws *WinState) { ws.maybeStartLog() })
+				})
 				continue
 			}
 			switch e.Op {
 			case 'S':
-				// Synthetic event emitted by startLogChan after a re-run of
-				// ReadWriteSeq (ErrSeqMismatch on ReadLog).  Reset our
-				// counter to the newly recorded position.
+				// Synthetic event emitted by startLogChan after it reopened
+				// the log (ErrSeqMismatch on ReadLog).  Reset our counter to
+				// the new position.  Runs are not adjusted for the edits in
+				// the gap; clients re-highlight after those edits anyway.
 				ws.seq = e.Q0
 			case 'I':
 				ws.seq++
@@ -293,19 +300,14 @@ func (ws *WinState) run() {
 	}
 }
 
-// startLogChan opens window ws.ID via acme.Open, records the current
-// edit-sequence position via ReadWriteSeq, then starts a goroutine that
-// delivers body-edit events.
+// startLogChan opens window ws.ID via acme.Open, arms the window's seq guard
+// at its current seq with ReadWriteSeq and opens the log right away, so the
+// log starts at that seq; then it starts a goroutine that delivers body-edit
+// events.
 //
-// ReadWriteSeq (open <id>/seq ORDWR → read N → write N → close) is atomic
-// with respect to concurrent body edits: if an edit races between the read
-// and write, acme rejects the write with ErrSeqMismatch and ReadWriteSeq is
-// retried.
-//
-// If ErrSeqMismatch is returned while reading the log (a gap between the
-// ReadWriteSeq and the first read), the goroutine resets the log fid,
-// re-runs ReadWriteSeq, and emits a synthetic 'S' event so run() can update
-// ws.seq before continuing.
+// If ErrSeqMismatch is returned while reading the log (the position was no
+// longer available), the goroutine reopens the log the same way and emits a
+// synthetic 'S' event so run() can update ws.seq before continuing.
 //
 // The returned logChanMsg.cancel is a context.CancelFunc that cancels logCtx.
 // A closer goroutine blocks on <-logCtx.Done() then calls w.CloseFiles(),
@@ -320,21 +322,19 @@ func (ws *WinState) startLogChan() logChanMsg {
 		return logChanMsg{}
 	}
 
-	// rws calls ReadWriteSeq, retrying immediately on ErrSeqMismatch
-	// (edit raced between the read and write; retry is always safe).
-	rws := func() (int, bool) {
-		for {
-			seq, err := w.ReadWriteSeq()
-			if err == nil {
-				return seq, true
-			}
-			if !errors.Is(err, acme.ErrSeqMismatch) {
-				log.Error("ReadWriteSeq", zap.Error(err))
-				return 0, false
-			}
+	// openLog arms the guard at the current seq and opens the log at it.
+	openLog := func() (int, bool) {
+		seq, err := w.ReadWriteSeq()
+		if err == nil {
+			err = w.OpenLog()
 		}
+		if err != nil {
+			log.Error("open log", zap.Error(err))
+			return 0, false
+		}
+		return seq, true
 	}
-	initSeq, ok := rws()
+	initSeq, ok := openLog()
 	if !ok {
 		w.CloseFiles()
 		return logChanMsg{}
@@ -353,9 +353,9 @@ func (ws *WinState) startLogChan() logChanMsg {
 			e, err := w.ReadLog()
 			if err != nil {
 				if errors.Is(err, acme.ErrSeqMismatch) {
-					// Gap between ReadWriteSeq and first read; reset and retry.
+					// Position no longer available; reopen at the current seq.
 					w.Reset()
-					newSeq, ok := rws()
+					newSeq, ok := openLog()
 					if !ok {
 						return
 					}
@@ -500,12 +500,9 @@ func (ws *WinState) diffAndWrite(oldPal, newPal []style.PaletteEntry, oldRuns, n
 	}
 	log := logger.L(ws.ctx)
 	writeStyle := func(data []byte) flushResult {
-		// Re-arm immediately before writing so the check only fires if an
-		// edit races in the tiny window between WriteSeq and Style.
+		// Arm immediately before opening the style file, which takes the
+		// guard: the write is rejected if the body has moved past ws.seq.
 		if err := win.WriteSeq(ws.seq); err != nil {
-			if errors.Is(err, acme.ErrSeqMismatch) {
-				return flushSeqMismatch
-			}
 			if isConnErr(err) {
 				log.Error("write seq: connection error", zap.Error(err))
 				return flushConnErr
