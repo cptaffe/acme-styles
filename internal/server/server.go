@@ -115,6 +115,25 @@ func (s *Server) AddWin(id int) *WinState {
 	return ws
 }
 
+// EnsureWin returns the state for window id, registering it first if acme
+// has the window but its "new" log event has not been handled yet.  This
+// lets a client that sees a window before acme-styles does create a layer
+// on it.  Returns nil if acme has no such window.
+func (s *Server) EnsureWin(id int) *WinState {
+	if w := s.GetWin(id); w != nil {
+		return w
+	}
+	ws := s.AddWin(id)
+	if ws == nil {
+		return s.GetWin(id) // added concurrently
+	}
+	if ws.win == nil {
+		s.DelWin(id)
+		return nil
+	}
+	return ws
+}
+
 // DelWin removes the window from the registry and cancels its goroutine.
 // The run() goroutine closes the acme.Win when it sees ctx.Done().
 func (s *Server) DelWin(id int) {

@@ -291,7 +291,7 @@ func (fs *fsServer) srvOpen(ctx context.Context, fid *srv9p.Fid, mode uint8) err
 		if m != plan9.OREAD {
 			return fmt.Errorf("permission denied")
 		}
-		w := fs.s.GetWin(a.winID)
+		w := fs.s.EnsureWin(a.winID)
 		if w == nil {
 			return fmt.Errorf("window gone")
 		}
