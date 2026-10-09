@@ -139,10 +139,6 @@ func (sl *StyleLayer) Apply(seq int, entries []Entry) error {
 	if sl == nil {
 		return nil
 	}
-	if len(entries) == 0 {
-		sl.Clear()
-		return nil
-	}
 
 	fs, err := defaultFsys()
 	if err != nil {
@@ -156,6 +152,11 @@ func (sl *StyleLayer) Apply(seq int, entries []Entry) error {
 	var sb strings.Builder
 	for _, e := range entries {
 		fmt.Fprintf(&sb, "%d %d %s\n", e.Start, e.End-e.Start, e.Name)
+	}
+	if sb.Len() == 0 {
+		// An empty write would skip the guard; a blank line clears the
+		// layer through it.
+		sb.WriteString("\n")
 	}
 
 	fid, err := fs.Open(fmt.Sprintf("%d/layers/%d/style", sl.WinID, sl.LayerID), plan9.OWRITE)
@@ -180,8 +181,7 @@ func (sl *StyleLayer) WriteWithSeq(seq int, text string) error {
 		return nil
 	}
 	if text == "" {
-		sl.Clear()
-		return nil
+		text = "\n" // see Apply
 	}
 	fs, err := defaultFsys()
 	if err != nil {
