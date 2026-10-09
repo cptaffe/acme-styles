@@ -58,16 +58,18 @@ func main() {
 	// (acme-lsp, acme-treesitter, …): if we create it before the acme
 	// connection is established the socket reappears too quickly on restart
 	// for launchd to detect the gap and cycle those dependents.
+	// Open the log before listing windows so none created in between is
+	// missed.
+	lr, err := acme.Log()
+	if err != nil {
+		l.Fatal("acme.Log", zap.Error(err))
+	}
 	wins, err := acme.Windows()
 	if err != nil {
 		l.Fatal("acme.Windows", zap.Error(err))
 	}
 	for _, w := range wins {
 		s.AddWin(w.ID)
-	}
-	lr, err := acme.Log()
-	if err != nil {
-		l.Fatal("acme.Log", zap.Error(err))
 	}
 
 	conn, cleanup, err := p9srv.Post("acme-styles")
