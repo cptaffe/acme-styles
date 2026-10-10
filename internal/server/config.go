@@ -72,14 +72,6 @@ func parsePaletteLine(line string) (style.PaletteEntry, bool) {
 	e := style.PaletteEntry{Name: fields[0]}
 	for _, tok := range fields[1:] {
 		switch {
-		case tok == "bold":
-			e.Bold = true
-		case tok == "italic":
-			e.Italic = true
-		case tok == "underline":
-			e.Underline = true
-		case strings.HasPrefix(tok, "font="):
-			e.FontName = tok[5:]
 		case strings.HasPrefix(tok, "fg="):
 			e.FG = tok[3:]
 		case strings.HasPrefix(tok, "bg="):
