@@ -11,16 +11,16 @@
 //	}
 //
 // Each WinWatcher owns the body-read machinery (seq dance, large-insert
-// fallback, Get handling) and delivers a typed event stream.  Consumers
-// maintain only application-level state, calling watcher.Body() and
-// watcher.Seq() when they need the current snapshot.
+// fallback, Get handling) and delivers a typed event stream.  A GetEvent
+// carries the whole body and its seq, and an EditEvent the edit and the seq
+// after it, so a consumer that wants the body keeps it from the events alone,
+// applying each edit with Apply.
 package watch
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 	"unicode/utf8"
 
 	"9fans.net/go/acme"
@@ -48,15 +48,19 @@ type Event interface {
 // (Nr == 0) internally by performing a ReadAt and delivering GetEvent instead.
 type EditEvent struct {
 	Edit *acme.WinLogEvent
+	Seq  int // the body's seq after the edit
 }
 
 func (EditEvent) Kind() EventKind { return EventEdit }
 
 // GetEvent signals that the body was fully replaced: initial load, acme Get,
 // or a large insert whose text was not available inline.  WinWatcher has
-// already performed the seq-guarded ReadAt before delivering this event; call
-// watcher.Body() and watcher.Seq() to obtain the current state.
-type GetEvent struct{}
+// already performed the seq-guarded ReadAt before delivering this event, and
+// Body is what it read, at Seq.
+type GetEvent struct {
+	Body []byte
+	Seq  int
+}
 
 func (GetEvent) Kind() EventKind { return EventGet }
 
@@ -127,21 +131,12 @@ func Windows(ctx context.Context) (<-chan WindowInfo, error) {
 
 // ---- WinWatcher ----
 
-// WinWatcher tracks the body of one acme window and delivers a unified event
-// stream combining per-window log events and global lifecycle events.
-//
-// Body state is owned by the internal goroutine and exposed via the Body() and
-// Seq() accessors, which are safe to call from any goroutine.  Because each
-// body update allocates a new slice rather than modifying the previous one in
-// place, a slice obtained from Body() remains valid and stable even after the
-// WinWatcher updates to a newer body.
+// WinWatcher follows one acme window and delivers a unified event stream
+// combining per-window log events and global lifecycle events.  It shares no
+// state with its consumer: everything it learns arrives as an event.
 type WinWatcher struct {
-	id int
-
-	mu   sync.RWMutex
+	id   int
 	name string
-	body []byte
-	seq  int
 
 	events chan Event
 	cancel context.CancelFunc
@@ -150,28 +145,9 @@ type WinWatcher struct {
 // ID returns the window ID.
 func (w *WinWatcher) ID() int { return w.id }
 
-// Name returns the most recently known window name.  Safe to call from any
-// goroutine.
-func (w *WinWatcher) Name() string {
-	w.mu.RLock()
-	defer w.mu.RUnlock()
-	return w.name
-}
-
-// Body returns the current shadow body.  Safe to call from any goroutine.
-// The returned slice is stable: WinWatcher never modifies it in place.
-func (w *WinWatcher) Body() []byte {
-	w.mu.RLock()
-	defer w.mu.RUnlock()
-	return w.body
-}
-
-// Seq returns the current edit sequence number.  Safe to call from any goroutine.
-func (w *WinWatcher) Seq() int {
-	w.mu.RLock()
-	defer w.mu.RUnlock()
-	return w.seq
-}
+// Name returns the window's name when Watch was called; a RenameEvent
+// reports each later name.
+func (w *WinWatcher) Name() string { return w.name }
 
 // Events returns the event channel for this window.  The channel is closed
 // when the window is deleted, when ctx is cancelled, or when the watcher
@@ -181,19 +157,6 @@ func (w *WinWatcher) Events() <-chan Event { return w.events }
 // Close cancels the WinWatcher's internal context, causing the event goroutine
 // to exit and the events channel to close.
 func (w *WinWatcher) Close() { w.cancel() }
-
-func (w *WinWatcher) setBodySeq(body []byte, seq int) {
-	w.mu.Lock()
-	w.body = body
-	w.seq = seq
-	w.mu.Unlock()
-}
-
-func (w *WinWatcher) setName(name string) {
-	w.mu.Lock()
-	w.name = name
-	w.mu.Unlock()
-}
 
 // Watch creates a WinWatcher for the given window ID.  It opens the
 // per-window log (via acme.Open) and an independent acme/log reader for
@@ -351,11 +314,10 @@ func (w *WinWatcher) run(ctx context.Context, win *acme.Win, lr *acme.LogReader)
 	if err := openLogAt(win, initSeq); err != nil {
 		return
 	}
-	w.setBodySeq(initBody, initSeq)
 
 	// First event is always GetEvent.
 	select {
-	case w.events <- GetEvent{}:
+	case w.events <- GetEvent{Body: initBody, Seq: initSeq}:
 	case <-ctx.Done():
 		return
 	}
@@ -421,6 +383,7 @@ func (w *WinWatcher) run(ctx context.Context, win *acme.Win, lr *acme.LogReader)
 	}()
 
 	currentSeq := initSeq
+	name := w.name
 
 	for {
 		select {
@@ -450,9 +413,8 @@ func (w *WinWatcher) run(ctx context.Context, win *acme.Win, lr *acme.LogReader)
 					return
 				}
 				currentSeq = seq
-				w.setBodySeq(body, currentSeq)
 				select {
-				case w.events <- GetEvent{}:
+				case w.events <- GetEvent{Body: body, Seq: currentSeq}:
 				case <-ctx.Done():
 					return
 				}
@@ -467,21 +429,16 @@ func (w *WinWatcher) run(ctx context.Context, win *acme.Win, lr *acme.LogReader)
 					return
 				}
 				currentSeq = seq
-				w.setBodySeq(body, currentSeq)
 				select {
-				case w.events <- GetEvent{}:
+				case w.events <- GetEvent{Body: body, Seq: currentSeq}:
 				case <-ctx.Done():
 					return
 				}
 				continue
 			}
 
-			// Incremental: apply edit to a stable snapshot, then swap.
-			snapshot := w.Body()
-			Apply(&snapshot, e)
-			w.setBodySeq(snapshot, currentSeq)
 			select {
-			case w.events <- EditEvent{Edit: e}:
+			case w.events <- EditEvent{Edit: e, Seq: currentSeq}:
 			case <-ctx.Done():
 				return
 			}
@@ -498,9 +455,8 @@ func (w *WinWatcher) run(ctx context.Context, win *acme.Win, lr *acme.LogReader)
 					return
 				}
 				currentSeq = seq
-				w.setBodySeq(body, currentSeq)
 				select {
-				case w.events <- GetEvent{}:
+				case w.events <- GetEvent{Body: body, Seq: currentSeq}:
 				case <-ctx.Done():
 					return
 				}
@@ -515,8 +471,8 @@ func (w *WinWatcher) run(ctx context.Context, win *acme.Win, lr *acme.LogReader)
 			case "new", "put":
 				// The event carries the current window name; deliver
 				// RenameEvent if it differs from what we know.
-				if gm.name != "" && gm.name != w.Name() {
-					w.setName(gm.name)
+				if gm.name != "" && gm.name != name {
+					name = gm.name
 					select {
 					case w.events <- RenameEvent{Name: gm.name}:
 					case <-ctx.Done():
