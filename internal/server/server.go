@@ -46,14 +46,29 @@ func (s *Server) Wait() {
 	s.wg.Wait()
 }
 
-// AddWin creates a WinState and starts its goroutine for the given window ID.
+// AddWin creates a WinState and starts its goroutine for a window acme has
+// just created.  Returns nil if the window was already registered.  The
+// window is left untouched until a layer writes to it: a program such as win
+// opens its files after the window appears, and a guard armed on the window
+// meanwhile would be taken by its open.
+func (s *Server) AddWin(id int) *WinState {
+	return s.addWin(id, false)
+}
+
+// AddOpenWin is AddWin for a window open before acme-styles started, which
+// may still carry styles from a previous run: they are cleared first.
+func (s *Server) AddOpenWin(id int) *WinState {
+	return s.addWin(id, true)
+}
+
+// addWin creates a WinState and starts its goroutine for the given window ID.
 // Returns nil if the window was already registered.
 //
 // s.mu is never held while calling acme.Open: the lock is released, the
 // (potentially slow) open is performed, then the lock is re-acquired to
 // insert.  If another goroutine raced to add the same ID, the loser discards
 // what it opened.
-func (s *Server) AddWin(id int) *WinState {
+func (s *Server) addWin(id int, stale bool) *WinState {
 	s.mu.Lock()
 	if _, ok := s.wins[id]; ok {
 		s.mu.Unlock()
@@ -92,6 +107,7 @@ func (s *Server) AddWin(id int) *WinState {
 		fs:     afs,
 		win:    awin,
 		nextID: 1,
+		stale:  stale,
 	}
 
 	s.mu.Lock()

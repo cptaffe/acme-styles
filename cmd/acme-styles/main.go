@@ -69,7 +69,7 @@ func main() {
 		l.Fatal("acme.Windows", zap.Error(err))
 	}
 	for _, w := range wins {
-		s.AddWin(w.ID)
+		s.AddOpenWin(w.ID)
 	}
 
 	conn, cleanup, err := p9srv.Post("acme-styles")

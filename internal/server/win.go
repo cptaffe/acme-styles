@@ -92,6 +92,9 @@ type WinState struct {
 	// can arm a guard (via SetSeqCheck / ConsumeSeqCheck) so that the next
 	// style write fails with "seq mismatch" if any edit arrived in between.
 	seq int
+	// stale is set for a window open before acme-styles started, whose
+	// styles from a previous run are cleared when run starts.
+	stale bool
 	// editCh delivers insert/delete events from id/log.  It is nil until the
 	// first layer is created for this window (lazy connection).
 	editCh <-chan *acme.WinLogEvent
@@ -163,7 +166,7 @@ func (ws *WinState) run() {
 	// Clear any stale styles from a previous acme-styles run.  Arm the
 	// guard at the current seq first: an acme that predates addr-style seq
 	// scoping may still hold a stale guard that would fail the style open.
-	if ws.win != nil {
+	if ws.win != nil && ws.stale {
 		log.Debug("clearing stale styles")
 		_, _ = ws.win.ReadWriteSeq() // best-effort
 		if err := ws.win.Style(nil); err != nil {
