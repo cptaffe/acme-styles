@@ -173,6 +173,56 @@ func (sl *StyleLayer) Apply(seq int, entries []Entry) error {
 	return nil
 }
 
+// ApplyRange is Apply for the range [q0, q1) alone: it replaces the layer's
+// runs there with entries, whose offsets are the body's, and leaves the rest
+// of the layer as it is.  Entries are clipped to the range.  Like Apply, it
+// returns ErrSeqMismatch if the body has moved past seq.
+func (sl *StyleLayer) ApplyRange(seq, q0, q1 int, entries []Entry) error {
+	if sl == nil {
+		return nil
+	}
+	fs, err := defaultFsys()
+	if err != nil {
+		return err
+	}
+	if err := sl.writeSeq(fs, seq); err != nil {
+		return err
+	}
+
+	addrFid, err := fs.Open(fmt.Sprintf("%d/layers/%d/addr", sl.WinID, sl.LayerID), plan9.OWRITE)
+	if err != nil {
+		return fmt.Errorf("open addr: %w", err)
+	}
+	_, err = fmt.Fprintf(addrFid, "%d %d", q0, q1)
+	addrFid.Close()
+	if err != nil {
+		return fmt.Errorf("write addr: %w", err)
+	}
+
+	var sb strings.Builder
+	for _, e := range entries {
+		fmt.Fprintf(&sb, "%d %d %s\n", e.Start-q0, e.End-e.Start, e.Name)
+	}
+	if sb.Len() == 0 {
+		// An empty write would skip the guard and leave the range as it
+		// was; a blank line clears it through the guard.
+		sb.WriteString("\n")
+	}
+
+	fid, err := fs.Open(fmt.Sprintf("%d/layers/%d/style", sl.WinID, sl.LayerID), plan9.OWRITE)
+	if err != nil {
+		return err
+	}
+	defer fid.Close()
+	if _, err := fid.Write([]byte(sb.String())); err != nil {
+		if err.Error() == "seq mismatch" {
+			return ErrSeqMismatch
+		}
+		return err
+	}
+	return nil
+}
+
 // WriteWithSeq arms acme-styles' seq guard (like Apply) and then writes
 // pre-formatted text (palette lines + run lines) to the style file.  Use this
 // when the tool wants to supply its own palette alongside seq-guarded runs.
