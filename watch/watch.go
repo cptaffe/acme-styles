@@ -10,7 +10,7 @@
 //	    go useWatcher(ctx, watcher)
 //	}
 //
-// Each WinWatcher owns the body-read machinery (seq dance, large-insert
+// Each WinWatcher owns the body-read machinery (seq dance, long-insert
 // fallback, Get handling) and delivers a typed event stream.  A GetEvent
 // carries the whole body and its seq, and an EditEvent the edit and the seq
 // after it, so a consumer that wants the body keeps it from the events alone,
@@ -45,8 +45,9 @@ type Event interface {
 }
 
 // EditEvent carries one incremental body change from the per-window log.
-// Edit.Nr is always > 0 for 'I' events; WinWatcher handles large inserts
-// (Nr == 0) internally by performing a ReadAt and delivering GetEvent instead.
+// An 'I' event always has its Text and Nr: where the log leaves out a long
+// insert's text, WinWatcher reads it from the body at the insert's seq, and
+// if the body has moved on, delivers a GetEvent instead.
 type EditEvent struct {
 	Edit *acme.WinLogEvent
 	Seq  int // the body's seq after the edit
@@ -201,6 +202,22 @@ func ReadAt(win *acme.Win, seq int) ([]byte, error) {
 		return nil, err
 	}
 	return win.ReadBody()
+}
+
+// readTextAt reads runes [q0, q1) of win's body as it is at seq.  It fails
+// with acme.ErrSeqMismatch if the body has moved past seq.
+func readTextAt(win *acme.Win, seq, q0, q1 int) ([]byte, error) {
+	if err := win.WriteSeq(seq); err != nil {
+		return nil, err
+	}
+	text, err := win.ReadData(q0, q1)
+	if err != nil {
+		return nil, err
+	}
+	if utf8.RuneCount(text) != q1-q0 {
+		return nil, fmt.Errorf("read %d runes of %d", utf8.RuneCount(text), q1-q0)
+	}
+	return text, nil
 }
 
 // openLogAt opens win's log so that it starts at seq: it arms the guard with
@@ -417,8 +434,19 @@ func (w *WinWatcher) run(ctx context.Context, win *acme.Win, lr *acme.LogReader)
 			}
 
 			e := msg.edit
-			if e.Op == 'I' && (e.Nr == 0 || e.Text == nil) {
-				// Large insert: text was omitted; re-read the body.
+			if e.Op == 'I' && e.Text == nil {
+				// The log leaves out a long insert's text: read it from
+				// the body at the insert's seq, or, if the body has
+				// moved on, read the whole body.
+				if text, err := readTextAt(win, currentSeq, e.Q0, e.Q1); err == nil {
+					e.Text, e.Nr = text, e.Q1-e.Q0
+					select {
+					case w.events <- EditEvent{Edit: e, Seq: currentSeq}:
+					case <-ctx.Done():
+						return
+					}
+					continue
+				}
 				body, seq, ok := doReadAt(currentSeq)
 				if !ok {
 					return
