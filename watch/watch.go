@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"unicode/utf8"
 
 	"9fans.net/go/acme"
@@ -211,9 +212,10 @@ func openLogAt(win *acme.Win, seq int) error {
 	return win.OpenLog()
 }
 
-// Apply applies one incremental log event to *body.  For 'I' events the text
-// is spliced in at Q0; for 'D' events [Q0, Q1) is removed.  A no-op when
-// *body is nil.  The Edit field of EditEvent always has Nr > 0 for 'I' events;
+// Apply applies one incremental log event to *body, in place, so another
+// slice of the same body may see the change.  For 'I' events the text is
+// spliced in at Q0; for 'D' events [Q0, Q1) is removed.  A no-op when *body
+// is nil.  The Edit field of EditEvent always has Nr > 0 for 'I' events;
 // WinWatcher never delivers EditEvent for large inserts.
 func Apply(body *[]byte, e *acme.WinLogEvent) {
 	if *body == nil {
@@ -227,27 +229,20 @@ func Apply(body *[]byte, e *acme.WinLogEvent) {
 	}
 }
 
-// Insert splices text into *body at rune position q0.
+// Insert splices text into *body at rune position q0, in place: the bytes
+// after q0 move up, and *body is reallocated only when it must grow.
 func Insert(body *[]byte, q0 int, text []byte) {
-	off := runeByteOffset(*body, q0)
-	grown := make([]byte, len(*body)+len(text))
-	copy(grown, (*body)[:off])
-	copy(grown[off:], text)
-	copy(grown[off+len(text):], (*body)[off:])
-	*body = grown
+	*body = slices.Insert(*body, runeByteOffset(*body, q0), text...)
 }
 
-// Delete removes runes [q0, q1) from *body.
+// Delete removes runes [q0, q1) from *body, in place.
 func Delete(body *[]byte, q0, q1 int) {
 	off0 := runeByteOffset(*body, q0)
 	off1 := runeByteOffset(*body, q1)
 	if off1 <= off0 {
 		return
 	}
-	shrunk := make([]byte, len(*body)-(off1-off0))
-	copy(shrunk, (*body)[:off0])
-	copy(shrunk[off0:], (*body)[off1:])
-	*body = shrunk
+	*body = slices.Delete(*body, off0, off1)
 }
 
 // runeByteOffset returns the byte index of rune n in b.  If n ≥ RuneCount(b),
