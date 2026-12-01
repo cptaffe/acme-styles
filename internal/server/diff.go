@@ -2,47 +2,6 @@ package server
 
 import "github.com/cptaffe/acme-styles/style"
 
-// adjustRunsInsert shifts and extends layer runs for an insertion of n runes
-// at q0.  Characters inserted strictly inside a run extend it; insertions at
-// a boundary fall into the right neighbour.
-func adjustRunsInsert(runs []style.StyleRun, q0, n int) {
-	for i := range runs {
-		r := &runs[i]
-		switch {
-		case q0 <= r.Start:
-			r.Start += n
-			r.End += n
-		case q0 < r.End:
-			r.End += n
-		}
-	}
-}
-
-// adjustRunsDelete applies deletion of runes [q0, q1) to a run slice,
-// returning the updated slice.
-func adjustRunsDelete(runs []style.StyleRun, q0, q1 int) []style.StyleRun {
-	n := q1 - q0
-	out := runs[:0]
-	for _, r := range runs {
-		switch {
-		case r.End <= q0:
-			out = append(out, r)
-		case r.Start >= q1:
-			out = append(out, style.StyleRun{Name: r.Name, Start: r.Start - n, End: r.End - n})
-		case r.Start < q0 && r.End > q1:
-			out = append(out, style.StyleRun{Name: r.Name, Start: r.Start, End: r.End - n})
-		case r.Start < q0:
-			if q0 > r.Start {
-				out = append(out, style.StyleRun{Name: r.Name, Start: r.Start, End: q0})
-			}
-		case r.End > q1:
-			out = append(out, style.StyleRun{Name: r.Name, Start: q0, End: r.End - n})
-			// completely inside deletion: discard
-		}
-	}
-	return out
-}
-
 // palettesEqual reports whether two palettes have the same named entries
 // with identical visual definitions (order-insensitive).
 func palettesEqual(a, b []style.PaletteEntry) bool {

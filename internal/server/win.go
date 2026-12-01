@@ -386,21 +386,21 @@ func (ws *WinState) startLogChan() logChanMsg {
 
 func (ws *WinState) applyInsert(q0, n int) {
 	for _, l := range ws.layers {
-		adjustRunsInsert(l.Runs, q0, n)
+		style.InsertRuns(l.Runs, q0, n)
 	}
-	adjustRunsInsert(ws.prevRuns, q0, n)
+	style.InsertRuns(ws.prevRuns, q0, n)
 	if ws.pending != nil {
-		adjustRunsInsert(ws.pending.runs, q0, n)
+		style.InsertRuns(ws.pending.runs, q0, n)
 	}
 }
 
 func (ws *WinState) applyDelete(q0, q1 int) {
 	for _, l := range ws.layers {
-		l.Runs = adjustRunsDelete(l.Runs, q0, q1)
+		l.Runs = style.DeleteRuns(l.Runs, q0, q1)
 	}
-	ws.prevRuns = adjustRunsDelete(ws.prevRuns, q0, q1)
+	ws.prevRuns = style.DeleteRuns(ws.prevRuns, q0, q1)
 	if ws.pending != nil {
-		ws.pending.runs = adjustRunsDelete(ws.pending.runs, q0, q1)
+		ws.pending.runs = style.DeleteRuns(ws.pending.runs, q0, q1)
 	}
 }
 
