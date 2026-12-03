@@ -2,7 +2,6 @@ package server
 
 import (
 	"sort"
-	"strconv"
 
 	"github.com/cptaffe/acme-styles/style"
 )
@@ -26,41 +25,24 @@ func layerSortKey(order []string, name string) int {
 	return len(order)
 }
 
-// mergePalettes merges the master palette with each layer's palette,
-// returning the merged palette and per-layer rename maps.  If a layer
-// defines an entry whose name already exists with a different visual
-// definition, the entry is suffixed with "_<layerID>" to avoid collision.
-func mergePalettes(master []style.PaletteEntry, layers []*Layer) ([]style.PaletteEntry, map[int]map[string]string) {
+// mergePalettes is the master palette and each layer's entries of names
+// it has not seen.  Acme takes no palette, so the first definition of a
+// name serves only to say the name is defined.
+func mergePalettes(master []style.PaletteEntry, layers []*Layer) []style.PaletteEntry {
 	out := append([]style.PaletteEntry{}, master...)
-	renameMaps := make(map[int]map[string]string)
-
+	seen := make(map[string]bool, len(out))
+	for _, e := range out {
+		seen[e.Name] = true
+	}
 	for _, l := range layers {
-		rm := make(map[string]string)
-		renameMaps[l.ID] = rm
-
 		for _, e := range l.Palette {
-			origName := e.Name
-			existingIdx := -1
-			for i, oe := range out {
-				if oe.Name == origName {
-					existingIdx = i
-					break
-				}
-			}
-			if existingIdx < 0 {
+			if !seen[e.Name] {
+				seen[e.Name] = true
 				out = append(out, e)
-				rm[origName] = origName
-			} else if out[existingIdx].Equal(e) {
-				rm[origName] = origName
-			} else {
-				newName := origName + "_" + strconv.Itoa(l.ID)
-				e.Name = newName
-				out = append(out, e)
-				rm[origName] = newName
 			}
 		}
 	}
-	return out, renameMaps
+	return out
 }
 
 // compose merges the master palette with all layers and produces a sorted,
@@ -85,13 +67,11 @@ func compose(master []style.PaletteEntry, order []string, layers []*Layer) ([]st
 	})
 	layers = sorted
 
-	palette, renameMaps := mergePalettes(master, layers)
+	palette := mergePalettes(master, layers)
 
-	// Build a set of known palette names so that runs referencing undefined
-	// entries can be skipped.  An undefined run would otherwise override a
-	// lower-priority layer's run with "base" (the fall-through in winparsestyle)
-	// rather than being transparent.  For example, an LSP "namespace" token
-	// that has no palette entry should not occlude treesitter's "string" span.
+	// Runs of undefined names are skipped, to be transparent rather than
+	// occlude a lower-priority layer's run.  For example, an LSP "namespace"
+	// token that has no palette entry should not hide treesitter's "string".
 	paletteNames := make(map[string]bool, len(palette))
 	for _, e := range palette {
 		paletteNames[e.Name] = true
@@ -106,24 +86,12 @@ func compose(master []style.PaletteEntry, order []string, layers []*Layer) ([]st
 	var events []event
 
 	for li, l := range layers {
-		rm := renameMaps[l.ID]
 		for _, r := range l.Runs {
-			if r.End <= r.Start || r.Name == "" {
+			if r.End <= r.Start || !paletteNames[r.Name] {
 				continue
 			}
-			name := r.Name
-			if rm != nil {
-				if renamed, ok := rm[r.Name]; ok {
-					name = renamed
-				}
-			}
-			// Skip runs whose style name is not in the merged palette —
-			// they have no visual definition and should be transparent.
-			if !paletteNames[name] {
-				continue
-			}
-			events = append(events, event{r.Start, li, name, false})
-			events = append(events, event{r.End, li, name, true})
+			events = append(events, event{r.Start, li, r.Name, false})
+			events = append(events, event{r.End, li, r.Name, true})
 		}
 	}
 

@@ -44,9 +44,8 @@ const doFlushTimeout = 15 * time.Second
 // after it closed without the window being deleted.
 const logRestartDelay = time.Second
 
-// flushMsg is a composed palette+run result waiting to be written to acme.
+// flushMsg is a composed run result waiting to be written to acme.
 type flushMsg struct {
-	pal  []style.PaletteEntry
 	runs []style.StyleRun
 }
 
@@ -63,7 +62,7 @@ type logChanMsg struct {
 // The fields ID, ctx, cancel, cmdCh, and srv are set once at construction and
 // may be read from any goroutine without a lock.
 //
-// All remaining fields (win, layers, nextID, prevPalette, prevRuns, pending,
+// All remaining fields (win, layers, nextID, flushed, prevRuns, pending,
 // flushTimer) are owned exclusively by the run() goroutine and must not be
 // accessed from any other goroutine.
 type WinState struct {
@@ -78,14 +77,14 @@ type WinState struct {
 	// fs is the private acme Fsys used by ws.win.  It is kept separately
 	// so that a stuck doFlushResult goroutine can be unblocked by calling
 	// fs.Close() without disturbing other windows' defaultFsys connections.
-	fs          *acme.Fsys
-	win         *acme.Win
-	layers      []*Layer
-	nextID      int
-	prevPalette []style.PaletteEntry
-	prevRuns    []style.StyleRun
-	pending     *flushMsg
-	flushTimer  *time.Timer
+	fs         *acme.Fsys
+	win        *acme.Win
+	layers     []*Layer
+	nextID     int
+	flushed    bool // prevRuns is what acme has
+	prevRuns   []style.StyleRun
+	pending    *flushMsg
+	flushTimer *time.Timer
 	// seq is the window's edit sequence counter.  It is initialised from
 	// acme's seq file when the log channel is opened, then incremented on
 	// every 'I' and 'D' event.  Clients read it via the layer's seq file and
@@ -163,16 +162,16 @@ func (ws *WinState) run() {
 	ws.flushTimer = time.NewTimer(coalesceDelay)
 	ws.flushTimer.Stop()
 
-	// Clear any stale styles from a previous acme-styles run.  Arm the
+	// Clear any stale spans from a previous acme-styles run.  Arm the
 	// guard at the current seq first: an acme that predates addr-style seq
-	// scoping may still hold a stale guard that would fail the style open.
+	// scoping may still hold a stale guard that would fail the spans open.
 	if ws.win != nil && ws.stale {
-		log.Debug("clearing stale styles")
+		log.Debug("clearing stale spans")
 		_, _ = ws.win.ReadWriteSeq() // best-effort
-		if err := ws.win.Style(nil); err != nil {
-			log.Error("clear style", zap.Error(err))
+		if err := ws.win.Spans(nil); err != nil {
+			log.Error("clear spans", zap.Error(err))
 		}
-		log.Debug("cleared stale styles")
+		log.Debug("cleared stale spans")
 	}
 
 	// Edit tracking is started lazily: id/log is only opened once the first
@@ -407,14 +406,14 @@ func (ws *WinState) applyDelete(q0, q1 int) {
 // scheduleFlush recomposes all layers and arms the coalesce timer.
 // Must be called from within the window goroutine.
 func (ws *WinState) scheduleFlush() {
-	newPalette, newRuns := compose(ws.srv.masterPalette, ws.srv.layerOrder, ws.layers)
-	ws.pending = &flushMsg{newPalette, newRuns}
+	_, newRuns := compose(ws.srv.masterPalette, ws.srv.layerOrder, ws.layers)
+	ws.pending = &flushMsg{newRuns}
 	resetTimer(ws.flushTimer, coalesceDelay)
 }
 
 // doFlushResult calls diffAndWrite with the current pending composition and
 // returns the result.  It is safe to call from a goroutine launched by run()
-// because it only reads ws fields (prevPalette, prevRuns, pending, seq) that
+// because it only reads ws fields (flushed, prevRuns, pending, seq) that
 // run() does not touch while the goroutine is in flight (run() is blocked
 // waiting for the result channel), and uses the win pointer that was captured
 // before the goroutine was launched.
@@ -424,7 +423,7 @@ func (ws *WinState) scheduleFlush() {
 //
 // Must only be called when ws.pending != nil.
 func (ws *WinState) doFlushResult(win *acme.Win) flushResult {
-	return ws.diffAndWrite(ws.prevPalette, ws.pending.pal, ws.prevRuns, ws.pending.runs, win)
+	return ws.diffAndWrite(ws.prevRuns, ws.pending.runs, win)
 }
 
 // handleFlushResult applies the outcome of doFlushResult to ws.
@@ -432,7 +431,7 @@ func (ws *WinState) doFlushResult(win *acme.Win) flushResult {
 func (ws *WinState) handleFlushResult(result flushResult) {
 	switch result {
 	case flushOK:
-		ws.prevPalette = ws.pending.pal
+		ws.flushed = true
 		ws.prevRuns = ws.pending.runs
 		ws.pending = nil
 	case flushSeqMismatch:
@@ -443,8 +442,8 @@ func (ws *WinState) handleFlushResult(result flushResult) {
 		resetTimer(ws.flushTimer, coalesceDelay)
 	case flushConnErr:
 		// Connection to acme is broken.  Try to reopen it; if successful,
-		// schedule a retry.  prevRuns is left unchanged so the next diff
-		// writes the full correct state.
+		// schedule a retry, which writes all the runs.
+		ws.flushed = false
 		ws.reopenWin()
 		if ws.win != nil {
 			resetTimer(ws.flushTimer, coalesceDelay)
@@ -488,8 +487,8 @@ func isConnErr(err error) bool {
 		strings.Contains(err.Error(), "broken pipe")
 }
 
-// diffAndWrite compares old and new compositions and writes the minimal
-// diff to acme.  Returns flushSeqMismatch if acme rejected with "seq
+// diffAndWrite compares old and new runs and writes the minimal diff to
+// acme, or all of them on the first flush.  Returns flushSeqMismatch if acme rejected with "seq
 // mismatch" (caller should retry after next I/D), flushConnErr if the
 // connection is broken (caller should reopen ws.win and retry), or
 // flushOK on success.
@@ -497,13 +496,13 @@ func isConnErr(err error) bool {
 // win must be the acme.Win to use; it is passed explicitly so that goroutine
 // callers can capture it before launch, avoiding a race with the timeout
 // path that sets ws.win = nil.
-func (ws *WinState) diffAndWrite(oldPal, newPal []style.PaletteEntry, oldRuns, newRuns []style.StyleRun, win *acme.Win) flushResult {
+func (ws *WinState) diffAndWrite(oldRuns, newRuns []style.StyleRun, win *acme.Win) flushResult {
 	if win == nil {
 		return flushConnErr
 	}
 	log := logger.L(ws.ctx)
-	writeStyle := func(data []byte) flushResult {
-		// Arm immediately before opening the style file, which takes the
+	writeSpans := func(data []byte) flushResult {
+		// Arm immediately before opening the spans file, which takes the
 		// guard: the write is rejected if the body has moved past ws.seq.
 		if err := win.WriteSeq(ws.seq); err != nil {
 			if isConnErr(err) {
@@ -512,40 +511,39 @@ func (ws *WinState) diffAndWrite(oldPal, newPal []style.PaletteEntry, oldRuns, n
 			}
 			log.Error("write seq", zap.Error(err))
 		}
-		if err := win.Style(data); err != nil {
+		if err := win.Spans(data); err != nil {
 			if errors.Is(err, acme.ErrSeqMismatch) {
 				return flushSeqMismatch
 			}
 			if isConnErr(err) {
-				log.Error("style write: connection error", zap.Error(err))
+				log.Error("spans write: connection error", zap.Error(err))
 				return flushConnErr
 			}
-			log.Error("style write", zap.Error(err))
+			log.Error("spans write", zap.Error(err))
 		}
 		return flushOK
 	}
-	if palettesEqual(oldPal, newPal) {
-		q0, q1, changed := diffRuns(oldRuns, newRuns)
-		if !changed {
-			return flushOK
-		}
-		data := []byte(formatAt(newPal, newRuns, q0, q1))
-		log.Debug("flush partial", zap.Int("q0", q0), zap.Int("q1", q1),
-			zap.Int("oldRuns", len(oldRuns)), zap.Int("newRuns", len(newRuns)))
-		if err := win.Addr("#%d,#%d", q0, q1); err != nil {
-			if isConnErr(err) {
-				log.Error("addr write: connection error", zap.Error(err))
-				return flushConnErr
-			}
-			// Non-fatal addr error (e.g. window closing): fall back to full write.
-			log.Debug("addr failed, falling back to full write", zap.Error(err))
-			return writeStyle([]byte(style.Format(newPal, newRuns)))
-		}
-		return writeStyle(data)
+	full := []byte(style.Format(nil, newRuns))
+	if !ws.flushed {
+		log.Debug("flush full", zap.Int("newRuns", len(newRuns)))
+		return writeSpans(full)
 	}
-	log.Debug("flush full (palette changed)",
+	q0, q1, changed := diffRuns(oldRuns, newRuns)
+	if !changed {
+		return flushOK
+	}
+	log.Debug("flush partial", zap.Int("q0", q0), zap.Int("q1", q1),
 		zap.Int("oldRuns", len(oldRuns)), zap.Int("newRuns", len(newRuns)))
-	return writeStyle([]byte(style.Format(newPal, newRuns)))
+	if err := win.Addr("#%d,#%d", q0, q1); err != nil {
+		if isConnErr(err) {
+			log.Error("addr write: connection error", zap.Error(err))
+			return flushConnErr
+		}
+		// Non-fatal addr error (e.g. window closing): fall back to full write.
+		log.Debug("addr failed, falling back to full write", zap.Error(err))
+		return writeSpans(full)
+	}
+	return writeSpans([]byte(formatAt(newRuns, q0, q1)))
 }
 
 // reopenWin closes the broken acme connection and opens a fresh one.
@@ -650,7 +648,7 @@ func (ws *WinState) IndexText() string {
 func (ws *WinState) ComposedText() string {
 	var result string
 	ws.call(func(ws *WinState) {
-		result = style.Format(ws.prevPalette, ws.prevRuns)
+		result = style.Format(nil, ws.prevRuns)
 	})
 	return result
 }

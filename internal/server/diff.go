@@ -2,25 +2,6 @@ package server
 
 import "github.com/cptaffe/acme-styles/style"
 
-// palettesEqual reports whether two palettes have the same named entries
-// with identical visual definitions (order-insensitive).
-func palettesEqual(a, b []style.PaletteEntry) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	bm := make(map[string]style.PaletteEntry, len(b))
-	for _, e := range b {
-		bm[e.Name] = e
-	}
-	for _, e := range a {
-		be, ok := bm[e.Name]
-		if !ok || !e.Equal(be) {
-			return false
-		}
-	}
-	return true
-}
-
 // diffRuns finds the minimal dirty interval between two sorted,
 // non-overlapping run slices.
 func diffRuns(old, new []style.StyleRun) (q0, q1 int, changed bool) {

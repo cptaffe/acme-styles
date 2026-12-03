@@ -2,11 +2,9 @@ package server
 
 import "github.com/cptaffe/acme-styles/style"
 
-// formatAt returns the wire-format representation of palette and the subset
-// of runs that overlap [q0, q1), with run offsets expressed relative to q0.
-// It is used for partial addr-scoped writes to acme when only the palette
-// is unchanged and the dirty interval is known.
-func formatAt(palette []style.PaletteEntry, runs []style.StyleRun, q0, q1 int) string {
+// formatAt returns the runs that overlap [q0, q1), with offsets relative to
+// q0, as acme's spans file takes them after an address of #q0,#q1.
+func formatAt(runs []style.StyleRun, q0, q1 int) string {
 	out := make([]style.StyleRun, 0, len(runs))
 	for _, r := range runs {
 		if r.End <= q0 || r.Start >= q1 {
@@ -22,5 +20,5 @@ func formatAt(palette []style.PaletteEntry, runs []style.StyleRun, q0, q1 int) s
 		}
 		out = append(out, style.StyleRun{Name: r.Name, Start: start - q0, End: end - q0})
 	}
-	return style.Format(palette, out)
+	return style.Format(nil, out)
 }
