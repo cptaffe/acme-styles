@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -44,9 +45,29 @@ const doFlushTimeout = 15 * time.Second
 // after it closed without the window being deleted.
 const logRestartDelay = time.Second
 
-// flushMsg is a composed run result waiting to be written to acme.
-type flushMsg struct {
-	runs []style.StyleRun
+// flushed is a flush's outcome and the runs it wrote.
+type flushed struct {
+	result flushResult
+	runs   []style.StyleRun
+}
+
+// snapshot is what a flush reads of a window, copied so that the flush
+// goroutine shares nothing with run().
+type snapshot struct {
+	win      *acme.Win
+	layers   []*Layer
+	prevRuns []style.StyleRun
+	seq      int
+	flushed  bool
+}
+
+// snapshot copies what a flush needs.
+func (ws *WinState) snapshot() snapshot {
+	layers := make([]*Layer, len(ws.layers))
+	for i, l := range ws.layers {
+		layers[i] = &Layer{ID: l.ID, Name: l.Name, Runs: slices.Clone(l.Runs)}
+	}
+	return snapshot{ws.win, layers, slices.Clone(ws.prevRuns), ws.seq, ws.flushed}
 }
 
 // logChanMsg is the result delivered on logChanCh once startLogChan's
@@ -62,7 +83,7 @@ type logChanMsg struct {
 // The fields ID, ctx, cancel, cmdCh, and srv are set once at construction and
 // may be read from any goroutine without a lock.
 //
-// All remaining fields (win, layers, nextID, flushed, prevRuns, pending,
+// All remaining fields (win, layers, nextID, flushed, prevRuns, dirty,
 // flushTimer) are owned exclusively by the run() goroutine and must not be
 // accessed from any other goroutine.
 type WinState struct {
@@ -83,13 +104,13 @@ type WinState struct {
 	nextID     int
 	flushed    bool // prevRuns is what acme has
 	prevRuns   []style.StyleRun
-	pending    *flushMsg
+	dirty      bool // the layers have changed since prevRuns
 	flushTimer *time.Timer
 	// seq is the window's edit sequence counter.  It is initialised from
 	// acme's seq file when the log channel is opened, then incremented on
 	// every 'I' and 'D' event.  Clients read it via the layer's seq file and
 	// can arm a guard (via SetSeqCheck / ConsumeSeqCheck) so that the next
-	// style write fails with "seq mismatch" if any edit arrived in between.
+	// spans write fails with "seq mismatch" if any edit arrived in between.
 	seq int
 	// stale is set for a window open before acme-styles started, whose
 	// styles from a previous run are cleared when run starts.
@@ -163,7 +184,7 @@ func (ws *WinState) run() {
 	ws.flushTimer.Stop()
 
 	// Clear any stale spans from a previous acme-styles run.  Arm the
-	// guard at the current seq first: an acme that predates addr-style seq
+	// guard at the current seq first: an acme that predates addr-scoped seq
 	// scoping may still hold a stale guard that would fail the spans open.
 	if ws.win != nil && ws.stale {
 		log.Debug("clearing stale spans")
@@ -175,7 +196,7 @@ func (ws *WinState) run() {
 	}
 
 	// Edit tracking is started lazily: id/log is only opened once the first
-	// style layer is created for this window (see maybeStartLog / NewLayer).
+	// layer is created for this window (see maybeStartLog / NewLayer).
 	// Windows with no layers never open a log fid.
 	log.Debug("entering select loop")
 
@@ -203,7 +224,7 @@ func (ws *WinState) run() {
 				// Log file closed.  If the window was deleted, "del" on the
 				// global log cancels ctx shortly.  Otherwise (a read error)
 				// restart edit tracking, or ws.seq would freeze and every
-				// guarded style write would be rejected from now on.
+				// guarded spans write would be rejected from now on.
 				ws.editCh = nil
 				time.AfterFunc(logRestartDelay, func() {
 					ws.submit(func(ws *WinState) { ws.maybeStartLog() })
@@ -226,36 +247,34 @@ func (ws *WinState) run() {
 			}
 
 		case <-ws.flushTimer.C:
-			if ws.pending != nil {
-				// Run diffAndWrite in a goroutine so that the run() select
-				// loop remains unblocked.  If the goroutine takes longer
-				// than doFlushTimeout we close the private acme connection
-				// to unblock whatever 9P call it is stuck in, then wait for
-				// it to exit and reopen the connection.
-				//
-				// Capture ws.win before launching: the timeout path may set
-				// ws.win = nil (after waiting for the goroutine), and passing
-				// win explicitly avoids a race on the ws.win field.
-				capturedWin := ws.win
-				resultCh := make(chan flushResult, 1)
-				go func() { resultCh <- ws.doFlushResult(capturedWin) }()
+			if ws.dirty {
+				// Flush in a goroutine, on a snapshot, so that run() can
+				// give up on it: run() waits for it, serving nothing else,
+				// and if it takes longer than doFlushTimeout closes the
+				// private acme connection to unblock whatever 9P call it is
+				// stuck in, then reopens the connection.
+				resultCh := make(chan flushed, 1)
+				snap := ws.snapshot()
+				go func() { resultCh <- ws.doFlushResult(snap) }()
 				select {
-				case result := <-resultCh:
-					ws.handleFlushResult(result)
+				case f := <-resultCh:
+					ws.handleFlushResult(f)
 				case <-ws.ctx.Done():
 					// Closing the connection unblocks the goroutine quickly.
 					if ws.fs != nil {
 						ws.fs.Close()
 					}
+					returned := false
 					select {
 					case <-resultCh:
+						returned = true
 					case <-time.After(500 * time.Millisecond):
 					}
 					ws.flushTimer.Stop()
-					if ws.win != nil {
+					if ws.win != nil && returned {
 						ws.win.CloseFiles()
-						ws.win = nil
 					}
+					ws.win = nil
 					if ws.fs != nil {
 						ws.fs.Close()
 						ws.fs = nil
@@ -264,22 +283,16 @@ func (ws *WinState) run() {
 				case <-time.After(doFlushTimeout):
 					log.Warn("doFlush timed out; closing acme connection to unblock goroutine")
 					// Close the private connection.  The goroutine's in-flight
-					// 9P call will get an error and return flushConnErr shortly.
+					// 9P call will get an error and return flushConnErr shortly;
+					// it shares nothing else with run().
 					if ws.fs != nil {
 						ws.fs.Close()
-						// Do not nil ws.fs yet; the goroutine still holds a
-						// reference to ws.win (via the stack frame), so we wait
-						// for it to exit before we modify ws.
 					}
-					// Wait for the goroutine (expect a fast exit after close).
-					select {
-					case <-resultCh:
-					case <-time.After(500 * time.Millisecond):
-					}
-					// Now the goroutine has exited.  Safely update ws.
 					ws.fs = nil
 					ws.win = nil
-					// Try to restore the connection so future flushes work.
+					// Acme may not have what was being written: the next
+					// write is whole.
+					ws.flushed = false
 					ws.reopenWin()
 					if ws.win != nil {
 						resetTimer(ws.flushTimer, coalesceDelay)
@@ -387,10 +400,7 @@ func (ws *WinState) applyInsert(q0, n int) {
 	for _, l := range ws.layers {
 		style.InsertRuns(l.Runs, q0, n)
 	}
-	style.InsertRuns(ws.prevRuns, q0, n)
-	if ws.pending != nil {
-		style.InsertRuns(ws.pending.runs, q0, n)
-	}
+	ws.prevRuns = insertSpans(ws.prevRuns, q0, n)
 }
 
 func (ws *WinState) applyDelete(q0, q1 int) {
@@ -398,44 +408,49 @@ func (ws *WinState) applyDelete(q0, q1 int) {
 		l.Runs = style.DeleteRuns(l.Runs, q0, q1)
 	}
 	ws.prevRuns = style.DeleteRuns(ws.prevRuns, q0, q1)
-	if ws.pending != nil {
-		ws.pending.runs = style.DeleteRuns(ws.pending.runs, q0, q1)
-	}
 }
 
-// scheduleFlush recomposes all layers and arms the coalesce timer.
+// scheduleFlush marks the layers changed and arms the coalesce timer.
 // Must be called from within the window goroutine.
 func (ws *WinState) scheduleFlush() {
-	_, newRuns := compose(ws.srv.masterPalette, ws.srv.layerOrder, ws.layers)
-	ws.pending = &flushMsg{newRuns}
+	ws.dirty = true
 	resetTimer(ws.flushTimer, coalesceDelay)
 }
 
-// doFlushResult calls diffAndWrite with the current pending composition and
-// returns the result.  It is safe to call from a goroutine launched by run()
-// because it only reads ws fields (flushed, prevRuns, pending, seq) that
-// run() does not touch while the goroutine is in flight (run() is blocked
-// waiting for the result channel), and uses the win pointer that was captured
-// before the goroutine was launched.
+// doFlushResult composes the layers of s, keeping the names acme has
+// colors for, and writes what changed to acme.  It reads only s and ws's
+// fields that never change, so it may run in its own goroutine.
 //
-// win is passed explicitly so that the timeout path in run() can safely set
-// ws.win = nil without racing against this goroutine's accesses to win.
-//
-// Must only be called when ws.pending != nil.
-func (ws *WinState) doFlushResult(win *acme.Win) flushResult {
-	return ws.diffAndWrite(ws.prevRuns, ws.pending.runs, win)
+// The names are read from acme's styles files at each flush: runs of a name
+// that a theme comes to define reach acme with the next change to the
+// window's layers.
+func (ws *WinState) doFlushResult(s snapshot) flushed {
+	if s.win == nil {
+		return flushed{result: flushConnErr}
+	}
+	var defined map[string]bool
+	if data, err := s.win.Styles(); err != nil {
+		if isConnErr(err) {
+			return flushed{result: flushConnErr}
+		}
+		logger.L(ws.ctx).Debug("read styles", zap.Error(err))
+	} else {
+		defined = definedNames(data)
+	}
+	runs := compose(ws.srv.layerOrder, s.layers, defined)
+	return flushed{ws.diffAndWrite(s, runs), runs}
 }
 
 // handleFlushResult applies the outcome of doFlushResult to ws.
 // Must be called from within the window goroutine.
-func (ws *WinState) handleFlushResult(result flushResult) {
-	switch result {
+func (ws *WinState) handleFlushResult(f flushed) {
+	switch f.result {
 	case flushOK:
 		ws.flushed = true
-		ws.prevRuns = ws.pending.runs
-		ws.pending = nil
+		ws.prevRuns = f.runs
+		ws.dirty = false
 	case flushSeqMismatch:
-		// An edit raced between our WriteSeq and Style call.
+		// An edit raced between our WriteSeq and Spans call.
 		// The edit is already in the log stream and will increment ws.seq
 		// on the next I/D event, after which the flush timer will fire and
 		// retry with the correct seq.  No restart needed.
@@ -453,7 +468,7 @@ func (ws *WinState) handleFlushResult(result flushResult) {
 
 // restartLog cancels the current log reader goroutine and starts a new one,
 // which will re-read and re-arm acme's seq before opening the log.
-// Pending style data is kept so that doFlush retries once the new channel
+// Changed layers stay marked so that doFlush retries once the new channel
 // delivers its logChanMsg.
 func (ws *WinState) restartLog() {
 	if ws.logCancel != nil {
@@ -464,7 +479,7 @@ func (ws *WinState) restartLog() {
 	ws.maybeStartLog()
 	// Reschedule flush so the retry runs after the new log goroutine has
 	// initialised (and re-armed acme's seq check).
-	if ws.pending != nil {
+	if ws.dirty {
 		resetTimer(ws.flushTimer, coalesceDelay)
 	}
 }
@@ -488,23 +503,17 @@ func isConnErr(err error) bool {
 }
 
 // diffAndWrite compares old and new runs and writes the minimal diff to
-// acme, or all of them on the first flush.  Returns flushSeqMismatch if acme rejected with "seq
-// mismatch" (caller should retry after next I/D), flushConnErr if the
-// connection is broken (caller should reopen ws.win and retry), or
-// flushOK on success.
-//
-// win must be the acme.Win to use; it is passed explicitly so that goroutine
-// callers can capture it before launch, avoiding a race with the timeout
-// path that sets ws.win = nil.
-func (ws *WinState) diffAndWrite(oldRuns, newRuns []style.StyleRun, win *acme.Win) flushResult {
-	if win == nil {
-		return flushConnErr
-	}
+// acme, or all of them on the first flush.  Returns flushSeqMismatch if
+// acme rejected with "seq mismatch" (caller should retry after next I/D),
+// flushConnErr if the connection is broken (caller should reopen ws.win and
+// retry), or flushOK on success.
+func (ws *WinState) diffAndWrite(s snapshot, newRuns []style.StyleRun) flushResult {
+	win := s.win
 	log := logger.L(ws.ctx)
 	writeSpans := func(data []byte) flushResult {
 		// Arm immediately before opening the spans file, which takes the
 		// guard: the write is rejected if the body has moved past ws.seq.
-		if err := win.WriteSeq(ws.seq); err != nil {
+		if err := win.WriteSeq(s.seq); err != nil {
 			if isConnErr(err) {
 				log.Error("write seq: connection error", zap.Error(err))
 				return flushConnErr
@@ -523,17 +532,17 @@ func (ws *WinState) diffAndWrite(oldRuns, newRuns []style.StyleRun, win *acme.Wi
 		}
 		return flushOK
 	}
-	full := []byte(style.Format(nil, newRuns))
-	if !ws.flushed {
+	full := []byte(style.Format(newRuns))
+	if !s.flushed {
 		log.Debug("flush full", zap.Int("newRuns", len(newRuns)))
 		return writeSpans(full)
 	}
-	q0, q1, changed := diffRuns(oldRuns, newRuns)
+	q0, q1, changed := diffRuns(s.prevRuns, newRuns)
 	if !changed {
 		return flushOK
 	}
 	log.Debug("flush partial", zap.Int("q0", q0), zap.Int("q1", q1),
-		zap.Int("oldRuns", len(oldRuns)), zap.Int("newRuns", len(newRuns)))
+		zap.Int("oldRuns", len(s.prevRuns)), zap.Int("newRuns", len(newRuns)))
 	if err := win.Addr("#%d,#%d", q0, q1); err != nil {
 		if isConnErr(err) {
 			log.Error("addr write: connection error", zap.Error(err))
@@ -642,24 +651,23 @@ func (ws *WinState) IndexText() string {
 	return result
 }
 
-// ComposedText returns the last style content that was written to acme —
-// i.e. the compositor's most recent full-replacement output for this window.
-// Returns an empty string if no flush has happened yet.
-func (ws *WinState) ComposedText() string {
+// SpansText returns the spans last written to acme's spans file for this
+// window, all of them, or nothing if no flush has happened yet.
+func (ws *WinState) SpansText() string {
 	var result string
 	ws.call(func(ws *WinState) {
-		result = style.Format(nil, ws.prevRuns)
+		result = style.Format(ws.prevRuns)
 	})
 	return result
 }
 
-// StyleText returns the serialized palette+runs for one layer.
-func (ws *WinState) StyleText(layID int) string {
+// LayerSpansText returns the spans of one layer.
+func (ws *WinState) LayerSpansText(layID int) string {
 	var result string
 	ws.call(func(ws *WinState) {
 		for _, l := range ws.layers {
 			if l.ID == layID {
-				result = style.Format(l.Palette, l.Runs)
+				result = style.Format(l.Runs)
 				return
 			}
 		}
@@ -711,10 +719,9 @@ func (ws *WinState) SetAddr(layID int, q0, q1 int) {
 	})
 }
 
-// ConsumeAddr captures and clears the pending addr for layID, matching acme's
-// behaviour of reading w->hasaddr/w->addr into the fid at style Topen time
-// and immediately clearing w->hasaddr.  Returns ok=false when no addr is
-// pending (full-replace mode).
+// ConsumeAddr captures and clears the pending addr for layID, as acme's
+// spans fid takes the window's addr when opened.  Returns ok=false when no
+// addr is pending (full-replace mode).
 func (ws *WinState) ConsumeAddr(layID int) (q0, q1 int, ok bool) {
 	ws.call(func(ws *WinState) {
 		for _, l := range ws.layers {
@@ -737,7 +744,7 @@ func (ws *WinState) GetSeq() int {
 	return seq
 }
 
-// SetSeqCheck arms the seq guard for layID: the next style write will be
+// SetSeqCheck arms the seq guard for layID: the next spans write will be
 // rejected with "seq mismatch" if ws.seq != check at that point.
 // Called at Clunk of a seq fid that received writes.
 func (ws *WinState) SetSeqCheck(layID int, check int) {
@@ -755,9 +762,9 @@ func (ws *WinState) SetSeqCheck(layID int, check int) {
 // ConsumeSeqCheck verifies the seq guard for layID and clears it.
 // Returns "seq mismatch" if the guard was armed and ws.seq != seqCheck.
 // Otherwise it returns the verified seq, or -1 if no guard was armed; pass
-// that to SetLayerStyle or SpliceLayerStyle so that runs are dropped if an
+// that to SetLayerSpans or SpliceLayerSpans so that runs are dropped if an
 // edit arrives before they are stored.
-// Called on the first Write to a style fid to reject stale writes eagerly.
+// Called on the first Write to a spans fid to reject stale writes eagerly.
 func (ws *WinState) ConsumeSeqCheck(layID int) (int, error) {
 	var mismatch bool
 	guard := -1
@@ -793,7 +800,7 @@ func (ws *WinState) SetLayerName(layID int, name string) {
 	})
 }
 
-// ClearAllLayers empties every layer's palette and runs, then schedules a
+// ClearAllLayers empties every layer's runs, then schedules a
 // flush.  Called when acme reports a "get" event for this window: the body
 // has been fully replaced via textreset+fileload, which bypasses the edit
 // log, so every layer's byte-offset spans are now stale and must not appear
@@ -802,19 +809,17 @@ func (ws *WinState) SetLayerName(layID int, name string) {
 func (ws *WinState) ClearAllLayers() {
 	ws.submit(func(ws *WinState) {
 		for _, l := range ws.layers {
-			l.Palette = nil
 			l.Runs = nil
 		}
 		ws.scheduleFlush()
 	})
 }
 
-// ClearLayer empties a layer's palette and runs, then schedules a flush.
+// ClearLayer empties a layer's runs, then schedules a flush.
 func (ws *WinState) ClearLayer(layID int) {
 	ws.submit(func(ws *WinState) {
 		for _, l := range ws.layers {
 			if l.ID == layID {
-				l.Palette = nil
 				l.Runs = nil
 				break
 			}
@@ -836,20 +841,19 @@ func (ws *WinState) DelLayer(layID int) {
 	})
 }
 
-// SetLayerStyle replaces a layer's palette and runs in full, then schedules
-// a flush.  Called at clunk of an ftStyle fid opened without an addr.
+// SetLayerSpans replaces a layer's runs in full, then schedules a flush.
+// Called as a spans fid opened without an addr is clunked.
 //
 // If guard >= 0 the update is dropped when ws.seq has moved past it: the runs
 // were computed for an older body, and the client re-highlights after the
 // edit.
-func (ws *WinState) SetLayerStyle(layID int, palette []style.PaletteEntry, runs []style.StyleRun, guard int) {
+func (ws *WinState) SetLayerSpans(layID int, runs []style.StyleRun, guard int) {
 	ws.submit(func(ws *WinState) {
 		if guard >= 0 && ws.seq != guard {
 			return
 		}
 		for _, l := range ws.layers {
 			if l.ID == layID {
-				l.Palette = palette
 				l.Runs = runs
 				break
 			}
@@ -858,12 +862,11 @@ func (ws *WinState) SetLayerStyle(layID int, palette []style.PaletteEntry, runs 
 	})
 }
 
-// SpliceLayerStyle applies a partial update to a layer: removes existing runs
-// that overlap [q0, q1), inserts absRuns in their place, merges palette
-// entries by name, then schedules a flush.  Called at clunk of an ftStyle fid
-// opened with an addr.
-// guard is as for SetLayerStyle.
-func (ws *WinState) SpliceLayerStyle(layID int, palette []style.PaletteEntry, absRuns []style.StyleRun, q0, q1, guard int) {
+// SpliceLayerSpans replaces a layer's runs within [q0, q1) with absRuns,
+// as acme replaces a window's spans in its address: what lies outside the
+// range of a run that crosses it stays.  Called as a spans fid opened with
+// an addr is clunked.  guard is as for SetLayerSpans.
+func (ws *WinState) SpliceLayerSpans(layID int, absRuns []style.StyleRun, q0, q1, guard int) {
 	ws.submit(func(ws *WinState) {
 		if guard >= 0 && ws.seq != guard {
 			return
@@ -872,29 +875,19 @@ func (ws *WinState) SpliceLayerStyle(layID int, palette []style.PaletteEntry, ab
 			if l.ID != layID {
 				continue
 			}
-			kept := l.Runs[:0]
+			var kept []style.StyleRun
 			for _, r := range l.Runs {
-				if r.End <= q0 || r.Start >= q1 {
-					kept = append(kept, r)
+				if r.Start < q0 {
+					kept = append(kept, style.StyleRun{Name: r.Name, Start: r.Start, End: min(r.End, q0)})
+				}
+				if r.End > q1 {
+					kept = append(kept, style.StyleRun{Name: r.Name, Start: max(r.Start, q1), End: r.End})
 				}
 			}
 			l.Runs = append(kept, absRuns...)
-			sort.Slice(l.Runs, func(i, j int) bool {
+			sort.SliceStable(l.Runs, func(i, j int) bool {
 				return l.Runs[i].Start < l.Runs[j].Start
 			})
-			for _, e := range palette {
-				merged := false
-				for i, oe := range l.Palette {
-					if oe.Name == e.Name {
-						l.Palette[i] = e
-						merged = true
-						break
-					}
-				}
-				if !merged {
-					l.Palette = append(l.Palette, e)
-				}
-			}
 			break
 		}
 		ws.scheduleFlush()

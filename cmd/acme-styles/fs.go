@@ -31,9 +31,9 @@ const (
 	ftLayerDir  = 5
 	ftName      = 6
 	ftCtl       = 7
-	ftStyle     = 8
+	ftSpans     = 8 // <winid>/layers/<layid>/spans
 	ftAddr      = 9
-	ftComposed  = 10 // <winid>/style — last compositor output written to acme
+	ftComposed  = 10 // <winid>/spans — the spans last written to acme
 	ftSeq       = 11 // <winid>/layers/<layid>/seq — edit sequence guard
 )
 
@@ -87,8 +87,8 @@ func (fs *fsServer) makeDir(ft, winID, layID int) plan9.Dir {
 	case ftCtl:
 		name = "ctl"
 		mode = 0222
-	case ftStyle:
-		name = "style"
+	case ftSpans:
+		name = "spans"
 		mode = 0666
 	case ftAddr:
 		name = "addr"
@@ -97,7 +97,7 @@ func (fs *fsServer) makeDir(ft, winID, layID int) plan9.Dir {
 		name = "seq"
 		mode = 0666
 	case ftComposed:
-		name = "style"
+		name = "spans"
 		mode = 0444
 	}
 	return plan9.Dir{
@@ -136,7 +136,7 @@ func (fs *fsServer) walkStep(ft, winID, layID int, name string) (int, int, int, 
 		switch name {
 		case "layers":
 			return ftLayersDir, winID, 0, nil
-		case "style":
+		case "spans":
 			return ftComposed, winID, 0, nil
 		}
 		return 0, 0, 0, ErrNoFile
@@ -162,8 +162,8 @@ func (fs *fsServer) walkStep(ft, winID, layID int, name string) (int, int, int, 
 			return ftName, winID, layID, nil
 		case "ctl":
 			return ftCtl, winID, layID, nil
-		case "style":
-			return ftStyle, winID, layID, nil
+		case "spans":
+			return ftSpans, winID, layID, nil
 		case "addr":
 			return ftAddr, winID, layID, nil
 		case "seq":
@@ -197,7 +197,7 @@ func (fs *fsServer) buildReadDir(ft, winID, layID int) []byte {
 	case ftLayerDir:
 		dirs = append(dirs, fs.makeDir(ftName, winID, layID))
 		dirs = append(dirs, fs.makeDir(ftCtl, winID, layID))
-		dirs = append(dirs, fs.makeDir(ftStyle, winID, layID))
+		dirs = append(dirs, fs.makeDir(ftSpans, winID, layID))
 		dirs = append(dirs, fs.makeDir(ftAddr, winID, layID))
 		dirs = append(dirs, fs.makeDir(ftSeq, winID, layID))
 	}
@@ -217,12 +217,14 @@ type fidAux struct {
 	layID int
 	rbuf  []byte // pre-built read content (filled at Open, consumed by Read)
 	wbuf  []byte // accumulated write data (applied at Clunk)
-	// hasAddr/addrQ0/addrQ1 are captured from the layer at style Open time,
-	// matching acme's per-fid stylehasaddr/styleaddr fields.
+	wrote bool   // spans: written, even nothing
+	stale bool   // spans: the seq guard rejected a write; the rest are refused
+	// hasAddr/addrQ0/addrQ1 are captured from the layer as spans is opened,
+	// as acme's fids capture the window's addr.
 	hasAddr bool
 	addrQ0  int
 	addrQ1  int
-	// seqGuard is the window seq verified at the first style write, or -1.
+	// seqGuard is the window seq verified at the first spans write, or -1.
 	seqGuard int
 }
 
@@ -340,7 +342,7 @@ func (fs *fsServer) srvOpen(ctx context.Context, fid *srv9p.Fid, mode uint8) err
 			return fmt.Errorf("permission denied")
 		}
 		if w := fs.s.GetWin(a.winID); w != nil {
-			a.rbuf = []byte(w.ComposedText())
+			a.rbuf = []byte(w.SpansText())
 		}
 
 	case ftSeq:
@@ -350,16 +352,14 @@ func (fs *fsServer) srvOpen(ctx context.Context, fid *srv9p.Fid, mode uint8) err
 			}
 		}
 
-	case ftStyle:
+	case ftSpans:
 		if m == plan9.OREAD || m == plan9.ORDWR {
 			if w := fs.s.GetWin(a.winID); w != nil {
-				a.rbuf = []byte(w.StyleText(a.layID))
+				a.rbuf = []byte(w.LayerSpansText(a.layID))
 			}
 		}
 		if m == plan9.OWRITE || m == plan9.ORDWR {
-			// Matches acme xfid.c QWstyle Topen: capture and clear the layer's
-			// pending addr into the fid (analogous to copying w->hasaddr/w->addr
-			// into x->f->stylehasaddr/x->f->styleaddr and clearing w->hasaddr).
+			// As acme's spans: the fid takes the layer's pending addr.
 			if w := fs.s.GetWin(a.winID); w != nil {
 				a.addrQ0, a.addrQ1, a.hasAddr = w.ConsumeAddr(a.layID)
 			}
@@ -425,19 +425,25 @@ func (fs *fsServer) srvWrite(ctx context.Context, fid *srv9p.Fid, data []byte, o
 	case ftSeq:
 		a.wbuf = append(a.wbuf, data...)
 
-	case ftStyle:
+	case ftSpans:
 		// On the first write, check and consume any armed seq guard so that
 		// a stale write is rejected before any data is accumulated.
-		if len(a.wbuf) == 0 {
+		if a.stale {
+			return 0, fmt.Errorf("seq mismatch")
+		}
+		if !a.wrote {
 			if w := fs.s.GetWin(a.winID); w != nil {
 				guard, err := w.ConsumeSeqCheck(a.layID)
 				if err != nil {
+					a.stale = true
 					return 0, err
 				}
 				a.seqGuard = guard
 			}
 		}
 		// Accumulate all writes; parse and apply atomically at Clunk.
+		// A write of nothing counts, as in acme: it clears.
+		a.wrote = true
 		a.wbuf = append(a.wbuf, data...)
 
 	default:
@@ -448,7 +454,7 @@ func (fs *fsServer) srvWrite(ctx context.Context, fid *srv9p.Fid, data []byte, o
 
 func (fs *fsServer) srvClunk(fid *srv9p.Fid) {
 	a, ok := fid.Aux().(*fidAux)
-	if !ok || a == nil || len(a.wbuf) == 0 {
+	if !ok || a == nil {
 		return
 	}
 	w := fs.s.GetWin(a.winID)
@@ -456,37 +462,30 @@ func (fs *fsServer) srvClunk(fid *srv9p.Fid) {
 		return
 	}
 
-	if a.ft == ftSeq {
+	switch a.ft {
+	case ftSeq:
 		if check, err := strconv.Atoi(strings.TrimSpace(string(a.wbuf))); err == nil {
 			w.SetSeqCheck(a.layID, check)
 		}
-		return
-	}
-
-	if a.ft != ftStyle {
-		return
-	}
-	palette, runs := server.ParseStyleContent(string(a.wbuf))
-	if a.hasAddr {
-		absRuns := make([]style.StyleRun, 0, len(runs))
+	case ftSpans:
+		if !a.wrote || a.stale {
+			return
+		}
+		runs := server.ParseSpans(string(a.wbuf))
+		if !a.hasAddr {
+			w.SetLayerSpans(a.layID, runs, a.seqGuard)
+			return
+		}
+		// Starts count from the address; spans are clipped to it.
+		abs := make([]style.StyleRun, 0, len(runs))
 		for _, r := range runs {
-			abs := style.StyleRun{
-				Name:  r.Name,
-				Start: r.Start + a.addrQ0,
-				End:   r.End + a.addrQ0,
-			}
-			if abs.Start < a.addrQ0 {
-				abs.Start = a.addrQ0
-			}
-			if abs.End > a.addrQ1 {
-				abs.End = a.addrQ1
-			}
-			if abs.Start < abs.End {
-				absRuns = append(absRuns, abs)
+			r.Start += a.addrQ0
+			r.End += a.addrQ0
+			r.End = min(r.End, a.addrQ1)
+			if r.Start < r.End {
+				abs = append(abs, r)
 			}
 		}
-		w.SpliceLayerStyle(a.layID, palette, absRuns, a.addrQ0, a.addrQ1, a.seqGuard)
-	} else {
-		w.SetLayerStyle(a.layID, palette, runs, a.seqGuard)
+		w.SpliceLayerSpans(a.layID, abs, a.addrQ0, a.addrQ1, a.seqGuard)
 	}
 }

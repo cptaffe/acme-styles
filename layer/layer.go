@@ -1,25 +1,17 @@
 // Package layer provides a client-side library for working with the
 // acme-styles compositor.
 //
-// The compositor is a 9P file server that maintains named layers of
-// syntax-highlight runs per acme window and composes them into a single
-// style stream written to acme's N/style file.
+// The compositor is a 9P file server that keeps named layers of spans for
+// each acme window and composes them into the window's spans file.  A
+// layer's spans file takes what acme's does: lines of "start length name".
+// The names' colors are acme's, from its styles files.
 //
 // Typical usage for a highlight tool:
 //
 //	sl, err := layer.Open(winID, "treesitter")
 //	if err != nil { ... }
 //	defer sl.Delete()           // clean up on exit
-//	sl.Apply(entries)           // write highlight spans
-//
-// Tools that want to supply their own palette definitions alongside runs
-// can use Write with raw wire-format text:
-//
-//	sl.Write(":keyword fg=#569cd6\n10 3 keyword\n")
-//
-// Or use the style package to construct the wire format from typed values:
-//
-//	sl.WriteAt(q0, q1, style.Format(palette, runs))
+//	sl.Apply(seq, entries)      // write highlight spans
 package layer
 
 import (
@@ -107,114 +99,53 @@ func FindLayer(winID int, name string) (*StyleLayer, bool) {
 }
 
 // ErrSeqMismatch is returned by Apply when the window's edit-sequence number
-// has advanced past seq before the first byte was written to the style file.
-// The caller should discard the stale result and re-highlight once the
-// triggering edit's notification arrives.
+// has advanced past seq before the spans were written.  The caller should
+// discard the stale result and re-highlight once the triggering edit's
+// notification arrives.
 var ErrSeqMismatch = errors.New("seq mismatch")
 
-// writeSeq writes seq to the layer's seq file (OWRITE).  acme-styles records
-// the value at Clunk and rejects the subsequent style write with ErrSeqMismatch
-// if ws.seq has advanced past seq by then — i.e. an edit arrived between the
-// caller's last-known seq and the style write.
-func (sl *StyleLayer) writeSeq(fs *client.Fsys, seq int) error {
-	fid, err := fs.Open(fmt.Sprintf("%d/layers/%d/seq", sl.WinID, sl.LayerID), plan9.OWRITE)
-	if err != nil {
-		return err
-	}
-	defer fid.Close()
-	_, err = fmt.Fprintf(fid, "%d", seq)
-	return err
-}
-
-// Apply writes the given highlight spans to the layer using the master
-// palette (defined in ~/lib/acme/styles) for colour/font information.
-// seq must be the caller's local edit-sequence counter — the number of body
-// edits the caller has observed so far.  acme-styles rejects the write with
-// ErrSeqMismatch if any edit arrived that the caller has not yet seen, so
-// stale highlights are never applied.  The caller should re-highlight once
-// the new edit notification arrives.
-// Opening the layer's style file OWRITE causes acme-styles to clear and
-// replace its contents atomically; a compositor flush fires at clunk.
+// Apply replaces the layer's spans with entries.  seq must be the caller's
+// local edit-sequence counter, the number of body edits it has observed:
+// acme-styles rejects the write with ErrSeqMismatch if an edit arrived that
+// the caller has not yet seen, so stale spans are never applied.
 func (sl *StyleLayer) Apply(seq int, entries []Entry) error {
 	if sl == nil {
 		return nil
 	}
-
-	fs, err := defaultFsys()
-	if err != nil {
-		return err
-	}
-
-	if err := sl.writeSeq(fs, seq); err != nil {
-		return err
-	}
-
-	var sb strings.Builder
-	for _, e := range entries {
-		fmt.Fprintf(&sb, "%d %d %s\n", e.Start, e.End-e.Start, e.Name)
-	}
-	if sb.Len() == 0 {
-		// An empty write would skip the guard; a blank line clears the
-		// layer through it.
-		sb.WriteString("\n")
-	}
-
-	fid, err := fs.Open(fmt.Sprintf("%d/layers/%d/style", sl.WinID, sl.LayerID), plan9.OWRITE)
-	if err != nil {
-		return err
-	}
-	defer fid.Close()
-	if _, err := fid.Write([]byte(sb.String())); err != nil {
-		if err.Error() == "seq mismatch" {
-			return ErrSeqMismatch
-		}
-		return err
-	}
-	return nil
+	return sl.write(seq, false, 0, 0, entries)
 }
 
 // ApplyRange is Apply for the range [q0, q1) alone: it replaces the layer's
-// runs there with entries, whose offsets are the body's, and leaves the rest
-// of the layer as it is.  Entries are clipped to the range.  Like Apply, it
-// returns ErrSeqMismatch if the body has moved past seq.
+// spans there with entries, whose offsets are the body's, and leaves the
+// rest of the layer as it is.  Entries are clipped to the range.
 func (sl *StyleLayer) ApplyRange(seq, q0, q1 int, entries []Entry) error {
 	if sl == nil {
 		return nil
 	}
+	return sl.write(seq, true, q0, q1, entries)
+}
+
+// write arms the seq guard, writes the address if there is one, and
+// writes entries to the layer's spans file, counting from q0.  An empty
+// write clears, as in acme.
+func (sl *StyleLayer) write(seq int, hasAddr bool, q0, q1 int, entries []Entry) error {
 	fs, err := defaultFsys()
 	if err != nil {
 		return err
 	}
-	if err := sl.writeSeq(fs, seq); err != nil {
+	if err := sl.file(fs, "seq", fmt.Sprintf("%d", seq)); err != nil {
 		return err
 	}
-
-	addrFid, err := fs.Open(fmt.Sprintf("%d/layers/%d/addr", sl.WinID, sl.LayerID), plan9.OWRITE)
-	if err != nil {
-		return fmt.Errorf("open addr: %w", err)
-	}
-	_, err = fmt.Fprintf(addrFid, "%d %d", q0, q1)
-	addrFid.Close()
-	if err != nil {
+	if !hasAddr {
+		q0 = 0
+	} else if err := sl.file(fs, "addr", fmt.Sprintf("%d %d", q0, q1)); err != nil {
 		return fmt.Errorf("write addr: %w", err)
 	}
-
 	var sb strings.Builder
 	for _, e := range entries {
 		fmt.Fprintf(&sb, "%d %d %s\n", e.Start-q0, e.End-e.Start, e.Name)
 	}
-	if sb.Len() == 0 {
-		// An empty write would skip the guard and leave the range as it
-		// was; a blank line clears it through the guard.
-		sb.WriteString("\n")
-	}
-
-	fid, err := fs.Open(fmt.Sprintf("%d/layers/%d/style", sl.WinID, sl.LayerID), plan9.OWRITE)
-	if err != nil {
-		return err
-	}
-	defer fid.Close()
-	if _, err := fid.Write([]byte(sb.String())); err != nil {
+	if err := sl.file(fs, "spans", sb.String()); err != nil {
 		if err.Error() == "seq mismatch" {
 			return ErrSeqMismatch
 		}
@@ -223,99 +154,15 @@ func (sl *StyleLayer) ApplyRange(seq, q0, q1 int, entries []Entry) error {
 	return nil
 }
 
-// WriteWithSeq arms acme-styles' seq guard (like Apply) and then writes
-// pre-formatted text (palette lines + run lines) to the style file.  Use this
-// when the tool wants to supply its own palette alongside seq-guarded runs.
-func (sl *StyleLayer) WriteWithSeq(seq int, text string) error {
-	if sl == nil {
-		return nil
-	}
-	if text == "" {
-		text = "\n" // see Apply
-	}
-	fs, err := defaultFsys()
-	if err != nil {
-		return err
-	}
-	if err := sl.writeSeq(fs, seq); err != nil {
-		return err
-	}
-	fid, err := fs.Open(fmt.Sprintf("%d/layers/%d/style", sl.WinID, sl.LayerID), plan9.OWRITE)
-	if err != nil {
-		return err
-	}
-	defer fid.Close()
-	if _, err := fid.Write([]byte(text)); err != nil {
-		if err.Error() == "seq mismatch" {
-			return ErrSeqMismatch
-		}
-		return err
-	}
-	return nil
-}
-
-// Write sends pre-formatted layer text directly to the compositor.
-// The format mirrors the acme-styles wire format: optional palette lines
-// starting with ':' (e.g. ":keyword fg=#569cd6 bold") followed by run
-// lines of the form "start length name".
-//
-// Use Write instead of Apply when the tool needs to supply its own
-// palette definitions rather than relying on the master palette.
-func (sl *StyleLayer) Write(text string) error {
-	if sl == nil {
-		return nil
-	}
-	fs, err := defaultFsys()
-	if err != nil {
-		return err
-	}
-
-	fid, err := fs.Open(fmt.Sprintf("%d/layers/%d/style", sl.WinID, sl.LayerID), plan9.OWRITE)
+// file opens the layer's file name for writing, writes text, even none,
+// and closes it.
+func (sl *StyleLayer) file(fs *client.Fsys, name, text string) error {
+	fid, err := fs.Open(fmt.Sprintf("%d/layers/%d/%s", sl.WinID, sl.LayerID, name), plan9.OWRITE)
 	if err != nil {
 		return err
 	}
 	defer fid.Close()
 	_, err = fid.Write([]byte(text))
-	return err
-}
-
-// WriteAt writes text to the layer scoped to the range [q0, q1).  The
-// compositor captures the addr at style-open time, so this method writes
-// the addr file first and then opens the style file.
-//
-// text should contain the wire-format content for the range — palette lines
-// followed by run lines with offsets relative to q0.  Use style.Format to
-// construct text from typed values.
-//
-// This is the correct API for tools that apply a highlight to a specific
-// selection rather than replacing the entire layer.
-func (sl *StyleLayer) WriteAt(q0, q1 int, text string) error {
-	if sl == nil {
-		return nil
-	}
-	fs, err := defaultFsys()
-	if err != nil {
-		return err
-	}
-
-	// Write addr first — the compositor captures it when style is opened.
-	addrFid, err := fs.Open(fmt.Sprintf("%d/layers/%d/addr", sl.WinID, sl.LayerID), plan9.OWRITE)
-	if err != nil {
-		return fmt.Errorf("open addr: %w", err)
-	}
-	_, werr := fmt.Fprintf(addrFid, "%d %d", q0, q1)
-	addrFid.Close()
-	if werr != nil {
-		return fmt.Errorf("write addr: %w", werr)
-	}
-
-	// Open style — addr is captured at Topen.
-	fid, err := fs.Open(fmt.Sprintf("%d/layers/%d/style", sl.WinID, sl.LayerID), plan9.OWRITE)
-	if err != nil {
-		return fmt.Errorf("open style: %w", err)
-	}
-	_, err = fid.Write([]byte(text))
-	fid.Close()
 	return err
 }
 
@@ -341,19 +188,9 @@ func (sl *StyleLayer) Delete() {
 
 // ctl writes cmd to the layer's ctl file; best-effort.
 func (sl *StyleLayer) ctl(cmd string) {
-	fs, err := defaultFsys()
-	if err != nil {
-		return
+	if fs, err := defaultFsys(); err == nil {
+		sl.file(fs, "ctl", cmd) //nolint:errcheck
 	}
-	fid, err := fs.Open(
-		fmt.Sprintf("%d/layers/%d/ctl", sl.WinID, sl.LayerID),
-		plan9.OWRITE,
-	)
-	if err != nil {
-		return
-	}
-	fid.Write([]byte(cmd)) //nolint:errcheck
-	fid.Close()
 }
 
 // ---- functional helpers (for callers that manage their own fs connection) ----

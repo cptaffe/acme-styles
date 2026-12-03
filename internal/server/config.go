@@ -3,88 +3,73 @@ package server
 import (
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/cptaffe/acme-styles/style"
 )
 
-// Config holds all values parsed from the styles file.
+// Config holds the values parsed from the styles file.
 type Config struct {
-	// Palette is the master set of named style definitions prepended to
-	// every composite write sent to acme.
-	Palette []style.PaletteEntry
-
 	// LayerOrder lists layer names from highest priority (index 0) to
 	// lowest.  A "*" entry is the wildcard slot for layers not explicitly
 	// named; omitting "*" places unnamed layers at highest priority.
 	LayerOrder []string
 }
 
-// ParseConfig parses the master styles file into a Config.
+// ParseConfig parses the styles file into a Config.  Its "@ name" lines
+// give the layer order; other lines, such as the palette lines that once
+// gave colors, which are now acme's, are ignored.
 func ParseConfig(content string) Config {
 	var cfg Config
 	for _, line := range strings.Split(content, "\n") {
 		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
+		if !strings.HasPrefix(line, "@") {
 			continue
 		}
-		switch {
-		case strings.HasPrefix(line, ":"):
-			if e, ok := parsePaletteLine(line[1:]); ok {
-				cfg.Palette = append(cfg.Palette, e)
-			}
-		case strings.HasPrefix(line, "@"):
-			if name := strings.TrimSpace(line[1:]); name != "" {
-				cfg.LayerOrder = append(cfg.LayerOrder, name)
-			}
+		if name := strings.TrimSpace(line[1:]); name != "" {
+			cfg.LayerOrder = append(cfg.LayerOrder, name)
 		}
 	}
 	return cfg
 }
 
-// ParseStyleContent parses a complete style buffer (palette + run lines).
-func ParseStyleContent(content string) ([]style.PaletteEntry, []style.StyleRun) {
-	var palette []style.PaletteEntry
+// ParseSpans parses lines of a spans file, "start length name"; other
+// lines are ignored.
+func ParseSpans(content string) []style.StyleRun {
 	var runs []style.StyleRun
 	for _, line := range strings.Split(content, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if strings.HasPrefix(line, ":") {
-			if e, ok := parsePaletteLine(line[1:]); ok {
-				palette = append(palette, e)
-			}
-		} else {
-			if r, ok := parseRunLine(line); ok {
-				runs = append(runs, r)
-			}
+		if r, ok := parseRunLine(line); ok {
+			runs = append(runs, r)
 		}
 	}
-	return palette, runs
+	return runs
 }
 
-// parsePaletteLine parses "name [prop ...]" (after the leading ':' is stripped).
-func parsePaletteLine(line string) (style.PaletteEntry, bool) {
-	fields := strings.Fields(line)
-	if len(fields) == 0 {
-		return style.PaletteEntry{}, false
-	}
-	e := style.PaletteEntry{Name: fields[0]}
-	for _, tok := range fields[1:] {
-		switch {
-		case strings.HasPrefix(tok, "fg="):
-			e.FG = tok[3:]
-		case strings.HasPrefix(tok, "bg="):
-			e.BG = tok[3:]
+// definedNames returns the names given colors in data, lines of
+// theme(7): acme's styles files.
+func definedNames(data []byte) map[string]bool {
+	names := make(map[string]bool)
+	for _, line := range strings.Split(string(data), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 2 {
+			continue
+		}
+		name := strings.TrimPrefix(f[0], ":")
+		if name != "" && unicode.IsLetter(rune(name[0])) {
+			names[name] = true
 		}
 	}
-	return e, true
+	return names
 }
 
 // parseRunLine parses "start length name".
 func parseRunLine(line string) (style.StyleRun, bool) {
 	fields := strings.Fields(line)
 	if len(fields) < 3 {
+		return style.StyleRun{}, false
+	}
+	// As acme's: a start is digits.
+	if fields[0][0] < '0' || fields[0][0] > '9' {
 		return style.StyleRun{}, false
 	}
 	start, err := strconv.Atoi(fields[0])

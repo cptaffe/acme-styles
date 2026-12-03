@@ -25,34 +25,18 @@ func layerSortKey(order []string, name string) int {
 	return len(order)
 }
 
-// mergePalettes is the master palette and each layer's entries of names
-// it has not seen.  Acme takes no palette, so the first definition of a
-// name serves only to say the name is defined.
-func mergePalettes(master []style.PaletteEntry, layers []*Layer) []style.PaletteEntry {
-	out := append([]style.PaletteEntry{}, master...)
-	seen := make(map[string]bool, len(out))
-	for _, e := range out {
-		seen[e.Name] = true
-	}
-	for _, l := range layers {
-		for _, e := range l.Palette {
-			if !seen[e.Name] {
-				seen[e.Name] = true
-				out = append(out, e)
-			}
-		}
-	}
-	return out
-}
-
-// compose merges the master palette with all layers and produces a sorted,
-// non-overlapping list of style runs.  Layers are sorted by their priority
-// in order (lower index = higher priority); ties are broken by layer ID
-// (lower ID = higher priority).  Runs from higher-priority layers occlude
+// compose merges all layers into a sorted, non-overlapping list of runs.
+// Layers are sorted by their priority in order (lower index = higher
+// priority); ties are broken by layer ID (lower ID = higher priority).  Runs from higher-priority layers occlude
 // lower-priority ones at overlapping positions.
-func compose(master []style.PaletteEntry, order []string, layers []*Layer) ([]style.PaletteEntry, []style.StyleRun) {
+//
+// Runs of names that defined does not hold are skipped, to be transparent
+// rather than occlude a lower-priority layer's run: an LSP "namespace"
+// token that acme has no colors for should not hide treesitter's "string".
+// A nil defined holds every name.
+func compose(order []string, layers []*Layer, defined map[string]bool) []style.StyleRun {
 	if len(layers) == 0 {
-		return master, nil
+		return nil
 	}
 
 	sorted := make([]*Layer, len(layers))
@@ -67,16 +51,6 @@ func compose(master []style.PaletteEntry, order []string, layers []*Layer) ([]st
 	})
 	layers = sorted
 
-	palette := mergePalettes(master, layers)
-
-	// Runs of undefined names are skipped, to be transparent rather than
-	// occlude a lower-priority layer's run.  For example, an LSP "namespace"
-	// token that has no palette entry should not hide treesitter's "string".
-	paletteNames := make(map[string]bool, len(palette))
-	for _, e := range palette {
-		paletteNames[e.Name] = true
-	}
-
 	type event struct {
 		pos      int
 		layerIdx int
@@ -87,7 +61,7 @@ func compose(master []style.PaletteEntry, order []string, layers []*Layer) ([]st
 
 	for li, l := range layers {
 		for _, r := range l.Runs {
-			if r.End <= r.Start || !paletteNames[r.Name] {
+			if r.End <= r.Start || defined != nil && !defined[r.Name] {
 				continue
 			}
 			events = append(events, event{r.Start, li, r.Name, false})
@@ -96,7 +70,7 @@ func compose(master []style.PaletteEntry, order []string, layers []*Layer) ([]st
 	}
 
 	if len(events) == 0 {
-		return palette, nil
+		return nil
 	}
 
 	sort.Slice(events, func(i, j int) bool {
@@ -140,5 +114,5 @@ func compose(master []style.PaletteEntry, order []string, layers []*Layer) ([]st
 		curPos = pos
 		curName = bestName()
 	}
-	return palette, result
+	return result
 }

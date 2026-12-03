@@ -43,3 +43,21 @@ func diffRuns(old, new []style.StyleRun) (q0, q1 int, changed bool) {
 	}
 	return q0, q1, true
 }
+
+// insertSpans moves runs across an insertion of n runes at q0 as acme moves
+// a window's spans: text inserted inside a run splits it and has no name.
+func insertSpans(runs []style.StyleRun, q0, n int) []style.StyleRun {
+	out := make([]style.StyleRun, 0, len(runs)+1)
+	for _, r := range runs {
+		switch {
+		case q0 <= r.Start:
+			out = append(out, style.StyleRun{Name: r.Name, Start: r.Start + n, End: r.End + n})
+		case q0 < r.End:
+			out = append(out, style.StyleRun{Name: r.Name, Start: r.Start, End: q0},
+				style.StyleRun{Name: r.Name, Start: q0 + n, End: r.End + n})
+		default:
+			out = append(out, r)
+		}
+	}
+	return out
+}

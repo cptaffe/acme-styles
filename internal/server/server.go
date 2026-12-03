@@ -7,32 +7,29 @@ import (
 
 	"9fans.net/go/acme"
 	"github.com/cptaffe/acme-styles/logger"
-	"github.com/cptaffe/acme-styles/style"
 	"go.uber.org/zap"
 )
 
 // Server is the global service state.
 //
-// masterPalette and layerOrder are read-only after NewServer returns and may
-// be accessed from any goroutine without holding mu.
+// layerOrder is read-only after NewServer returns and may be accessed from
+// any goroutine without holding mu.
 //
 // mu protects only the wins map; it is never held while doing any I/O.
 type Server struct {
-	masterPalette []style.PaletteEntry
-	layerOrder    []string
-	mu            sync.Mutex
-	wins          map[int]*WinState
-	ctx           context.Context // root context; cancelled on shutdown
-	wg            sync.WaitGroup  // tracks live window goroutines
+	layerOrder []string
+	mu         sync.Mutex
+	wins       map[int]*WinState
+	ctx        context.Context // root context; cancelled on shutdown
+	wg         sync.WaitGroup  // tracks live window goroutines
 }
 
 // NewServer constructs a Server from the parsed config and root context.
 func NewServer(cfg Config, ctx context.Context) *Server {
 	return &Server{
-		masterPalette: cfg.Palette,
-		layerOrder:    cfg.LayerOrder,
-		wins:          make(map[int]*WinState),
-		ctx:           ctx,
+		layerOrder: cfg.LayerOrder,
+		wins:       make(map[int]*WinState),
+		ctx:        ctx,
 	}
 }
 
@@ -56,7 +53,7 @@ func (s *Server) AddWin(id int) *WinState {
 }
 
 // AddOpenWin is AddWin for a window open before acme-styles started, which
-// may still carry styles from a previous run: they are cleared first.
+// may still carry spans from a previous run: they are cleared first.
 func (s *Server) AddOpenWin(id int) *WinState {
 	return s.addWin(id, true)
 }

@@ -17,7 +17,7 @@ import (
 )
 
 func main() {
-	stylesFile := flag.String("styles", "", "master palette file (new :name format)")
+	stylesFile := flag.String("styles", "", "file whose \"@ name\" lines give the layers' order")
 	verbose := flag.Bool("v", false, "verbose logging")
 	flag.Parse()
 
@@ -42,7 +42,6 @@ func main() {
 		}
 		cfg = server.ParseConfig(string(data))
 		l.Info("loaded styles",
-			zap.Int("palette", len(cfg.Palette)),
 			zap.Int("layerOrder", len(cfg.LayerOrder)),
 			zap.String("path", *stylesFile))
 	}

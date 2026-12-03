@@ -20,5 +20,5 @@ func formatAt(runs []style.StyleRun, q0, q1 int) string {
 		}
 		out = append(out, style.StyleRun{Name: r.Name, Start: start - q0, End: end - q0})
 	}
-	return style.Format(nil, out)
+	return style.Format(out)
 }
